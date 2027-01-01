@@ -1,42 +1,50 @@
-import {Injectable} from '@angular/core';
+import { Injectable, inject, signal } from '@angular/core';
+import {toObservable} from '@angular/core/rxjs-interop';
 import {NetworkService} from '../../model/network/network.service';
-import {CreateSharingDTO, SharingDTO, SharingDTOKey,} from '../../../../common/entities/SharingDTO';
+import {
+  CreateSharingDTO,
+  PublicSharingDTO,
+  ResponseSharingDTO,
+} from '../../../../common/entities/SharingDTO';
 import {Router, RoutesRecognized} from '@angular/router';
-import {BehaviorSubject} from 'rxjs';
 import {distinctUntilChanged, filter} from 'rxjs/operators';
 import {QueryParams} from '../../../../common/QueryParams';
 import {UserDTO, UserRoles} from '../../../../common/entities/UserDTO';
 import {Utils} from '../../../../common/Utils';
 import {Config} from '../../../../common/config/public/Config';
-import {SearchQueryDTO} from '../../../../common/entities/SearchQueryDTO';
+import {DirectorySearch, SearchQueryDTO} from '../../../../common/entities/SearchQueryDTO';
+import {SearchQueryUtils} from '../../../../common/SearchQueryUtils';
 
 
-@Injectable()
+@Injectable({providedIn: 'root'})
 export class ShareService {
+  private networkService = inject(NetworkService);
+  private router = inject(Router);
+
   public readonly UnknownSharingKey = {
     sharingKey: 'UnknownSharingKey'
-  } as SharingDTO;
-  param: string = null;
-  queryParam: string = null;
-  sharingKey: string = null;
-  inited = false;
+  } as ResponseSharingDTO;
+  param: string | null = null;
+  queryParam: string | null = null;
+  public readonly sharingKey = signal<string | null>(null);
+  // true once the router read the sharing key of the first navigation (it might be none)
+  public readonly routeRecognized = signal(false);
+  // true once the sharing key is known (from the route or from the session user)
+  public readonly ready = signal(false);
   public ReadyPR: Promise<void>;
-  public sharingSubject: BehaviorSubject<SharingDTO> = new BehaviorSubject(
-    null
-  );
-  public sharingIsValid: BehaviorSubject<boolean> = new BehaviorSubject(
-    null
-  );
-  public currentSharing = this.sharingSubject
-    .asObservable()
+  public readonly sharing = signal<ResponseSharingDTO | null>(null);
+  public readonly sharingIsValid = signal<boolean | null>(null);
+  // a stream, so it can be awaited until the sharing is loaded
+  public currentSharing = toObservable(this.sharing)
     .pipe(filter((s) => s !== null))
     .pipe(distinctUntilChanged());
 
-  private resolve: () => void;
+  private resolve: (() => void) | null = null;
+  public readonly publicSharing = signal<PublicSharingDTO | null>(null);
 
-  constructor(private networkService: NetworkService, private router: Router) {
+  constructor() {
     this.ReadyPR = new Promise((resolve: () => void) => {
-      if (this.inited === true) {
+      if (this.ready()) {
         return resolve();
       }
       this.resolve = resolve;
@@ -45,43 +53,46 @@ export class ShareService {
     this.router.events.subscribe(async (val) => {
       if (val instanceof RoutesRecognized) {
         this.param =
-          val.state.root.firstChild.params[
+          val.state.root.firstChild?.params[
             QueryParams.gallery.sharingKey_params
             ] || null;
         this.queryParam =
-          val.state.root.firstChild.queryParams[
+          val.state.root.firstChild?.queryParams[
             QueryParams.gallery.sharingKey_query
             ] || null;
 
-        const changed = this.sharingKey !== (this.param || this.queryParam);
+        const changed = this.sharingKey() !== (this.param || this.queryParam);
         if (changed) {
-          this.sharingKey = this.param || this.queryParam || this.sharingKey;
+          this.sharingKey.set(this.param || this.queryParam || this.sharingKey());
+        }
+        this.routeRecognized.set(true);
+        if (changed) {
           await this.checkSharing();
         }
         if (this.resolve) {
           this.resolve();
           this.resolve = null;
-          this.inited = true;
+          this.ready.set(true);
         }
       }
     });
   }
 
-  public getUrl(share: SharingDTO): string {
-    return Utils.concatUrls(Config.Server.publicUrl, '/share/', share.sharingKey);
+  public getUrl(share: ResponseSharingDTO): string {
+    return Config.Server.getPublicUrl('/share/', share.sharingKey);
   }
 
 
-  onNewUser = async (user: UserDTO) => {
+  onNewUser = async (user: UserDTO | null): Promise<void> => {
     // if this is a sharing user or a logged-in user, get sharing key
-    if (user?.usedSharingKey || user?.role > UserRoles.LimitedGuest) {
+    if (user && (user.usedSharingKey || user.role > UserRoles.LimitedGuest)) {
       if (
-        (user?.usedSharingKey &&
-          user?.usedSharingKey !== this.sharingKey) ||
-        this.sharingSubject.value == null
+        (user.usedSharingKey &&
+          user.usedSharingKey !== this.sharingKey()) ||
+        this.sharing() == null
       ) {
-        this.sharingKey = user.usedSharingKey || this.getSharingKey();
-        if (!this.sharingKey) { //no key to fetch
+        this.sharingKey.set(user.usedSharingKey || this.getSharingKey());
+        if (!this.sharingKey()) { //no key to fetch
           return;
         }
         await this.getSharing();
@@ -89,58 +100,148 @@ export class ShareService {
       if (this.resolve) {
         this.resolve();
         this.resolve = null;
-        this.inited = true;
+        this.ready.set(true);
       }
     }
   };
 
   public wait(): Promise<void> {
-    if (this.inited) {
+    if (this.ready()) {
       return Promise.resolve();
     }
     return this.ReadyPR;
   }
 
+  private static validateDefaultViews(
+    defaultDirectoryView?: string,
+    defaultSearchView?: SearchQueryDTO
+  ): void {
+    if (defaultDirectoryView && defaultSearchView) {
+      throw new Error(
+        'defaultDirectoryView and defaultSearchView cannot be set at the same time'
+      );
+    }
+  }
+
   public createSharing(
     dir: string,
-    password: string,
-    valid: number
-  ): Promise<SharingDTO> {
+    password: string | null,
+    valid: number,
+    defaultDirectoryView?: string,
+    defaultSearchView?: SearchQueryDTO
+  ): Promise<ResponseSharingDTO> {
+    ShareService.validateDefaultViews(defaultDirectoryView, defaultSearchView);
     // Legacy dir-based API: backend will convert to strict directory searchQuery if searchQuery not provided
     return this.networkService.postJson('/share/' + dir, {
       createSharing: {
         valid,
-        ...(!!password && {password: password}) // only add password if present
+        ...(!!password && {password: password}), // only add password if present
+        ...(!!defaultDirectoryView && {defaultDirectoryView}),
+        ...(!!defaultSearchView && {defaultSearchView}),
       } as CreateSharingDTO,
     });
   }
 
   public createSharingByQuery(
     searchQuery: SearchQueryDTO,
-    password: string,
-    valid: number
-  ): Promise<SharingDTO> {
+    password: string | null,
+    valid: number,
+    preventDownload: boolean,
+    defaultDirectoryView?: string,
+    defaultSearchView?: SearchQueryDTO
+  ): Promise<ResponseSharingDTO> {
+    ShareService.validateDefaultViews(defaultDirectoryView, defaultSearchView);
     return this.networkService.postJson('/share/', {
       createSharing: {
         valid,
         ...(!!password && {password: password}),
-        searchQuery
+        searchQuery,
+        preventDownload,
+        ...(!!defaultDirectoryView && {defaultDirectoryView}),
+        ...(!!defaultSearchView && {defaultSearchView}),
       } as CreateSharingDTO,
     });
+  }
+
+  /**
+   * Shares a directory (and its photos). The directory query is an exact match or a 'path/*' glob for recursive sharing.
+   */
+  public createSharingByDirectory(
+    directoryQuery: DirectorySearch,
+    password: string | null,
+    valid: number,
+    preventDownload: boolean,
+    defaultDirectoryView?: string
+  ): Promise<ResponseSharingDTO> {
+    return this.networkService.postJson('/share/', {
+      createSharing: {
+        valid,
+        ...(!!password && {password: password}),
+        directoryQuery,
+        preventDownload,
+        ...(!!defaultDirectoryView && {defaultDirectoryView}),
+      } as CreateSharingDTO,
+    });
+  }
+
+  public updateSharingByDirectory(
+    sharingId: number,
+    directoryQuery: DirectorySearch,
+    password: string | null,
+    valid: number,
+    preventDownload: boolean,
+    defaultDirectoryView?: string
+  ): Promise<ResponseSharingDTO> {
+    return this.networkService.putJson('/share/', {
+      updateSharing: {
+        id: sharingId,
+        valid,
+        password,
+        directoryQuery,
+        preventDownload,
+        ...(!!defaultDirectoryView && {defaultDirectoryView}),
+      } as CreateSharingDTO,
+    });
+  }
+
+  /**
+   * Where the sharing should be opened: its default view, otherwise its search query or its directory.
+   * Returns the router commands.
+   */
+  public getDefaultRoute(sharing: ResponseSharingDTO | null | undefined): string[] | null {
+    if (sharing?.defaultDirectoryView) {
+      return ['/gallery', sharing.defaultDirectoryView];
+    }
+    if (sharing?.defaultSearchView) {
+      return ['/search', SearchQueryUtils.urlify(sharing.defaultSearchView)];
+    }
+    if (sharing?.searchQuery) {
+      return ['/search', SearchQueryUtils.urlify(sharing.searchQuery)];
+    }
+    if (sharing?.directoryQuery) {
+      // for recursive sharing ('path/*') open the directory itself
+      return ['/gallery', Utils.canonizePath(sharing.directoryQuery.value).replace(/\/?\*$/, '')];
+    }
+    return null;
   }
 
   public updateSharing(
     dir: string,
     sharingId: number,
-    password: string,
-    valid: number
-  ): Promise<SharingDTO> {
+    password: string | null,
+    valid: number,
+    defaultDirectoryView?: string,
+    defaultSearchView?: SearchQueryDTO
+  ): Promise<ResponseSharingDTO> {
+    ShareService.validateDefaultViews(defaultDirectoryView, defaultSearchView);
     // Legacy dir-based API: backend will convert to strict directory searchQuery if searchQuery not provided
     return this.networkService.putJson('/share/' + dir, {
       updateSharing: {
         id: sharingId,
         valid,
         password,
+        ...(!!defaultDirectoryView && {defaultDirectoryView}),
+        ...(!!defaultSearchView && {defaultSearchView}),
       } as CreateSharingDTO,
     });
   }
@@ -148,66 +249,113 @@ export class ShareService {
   public updateSharingByQuery(
     sharingId: number,
     searchQuery: SearchQueryDTO,
-    password: string,
-    valid: number
-  ): Promise<SharingDTO> {
+    password: string | null,
+    valid: number,
+    preventDownload: boolean,
+    defaultDirectoryView?: string,
+    defaultSearchView?: SearchQueryDTO
+  ): Promise<ResponseSharingDTO> {
+    ShareService.validateDefaultViews(defaultDirectoryView, defaultSearchView);
     return this.networkService.putJson('/share/', {
       updateSharing: {
         id: sharingId,
         valid,
         password,
-        searchQuery
+        searchQuery,
+        preventDownload,
+        ...(!!defaultDirectoryView && {defaultDirectoryView}),
+        ...(!!defaultSearchView && {defaultSearchView}),
       } as CreateSharingDTO,
     });
   }
 
-  public getSharingKey(): string {
-    return this.sharingKey;
+  public getSharingKey(): string | null {
+    return this.sharingKey();
   }
 
   public isSharing(): boolean {
-    return this.sharingKey != null;
+    return this.sharingKey() != null;
   }
 
   public async getSharingListForQuery(
     query: SearchQueryDTO
-  ): Promise<SharingDTO[]> {
+  ): Promise<ResponseSharingDTO[]> {
     return this.networkService.getJson('/share/list/' + encodeURIComponent(JSON.stringify(query)));
   }
 
-  public getSharingList(): Promise<SharingDTO[]> {
+  public getSharingList(): Promise<ResponseSharingDTO[]> {
     if (!Config.Sharing.enabled) {
       return Promise.resolve([]);
     }
     return this.networkService.getJson('/share/listAll');
   }
 
-  public deleteSharing(sharing: SharingDTO): Promise<void> {
+  public deleteSharing(sharing: ResponseSharingDTO): Promise<void> {
     return this.networkService.deleteJson('/share/' + encodeURIComponent(sharing.sharingKey));
   }
 
   private async getSharing(): Promise<void> {
     try {
-      this.sharingSubject.next(null);
-      const sharing = await this.networkService.getJson<SharingDTO>(
+      this.sharing.set(null);
+      const sharing = await this.networkService.getJson<ResponseSharingDTO>(
         '/share/' + this.getSharingKey()
       );
-      this.sharingSubject.next(sharing);
+      this.sharing.set(sharing);
     } catch (e) {
-      this.sharingSubject.next(this.UnknownSharingKey);
+      this.sharing.set(this.UnknownSharingKey);
       console.error(e);
     }
   }
 
+  /**
+   * Leaves the current sharing (e.g.: on logout). The app behaves as if it was opened without a sharing link.
+   */
+  public dropSharing(): void {
+    this.sharingKey.set(null);
+    this.param = null;
+    this.queryParam = null;
+    this.sharing.set(null);
+    this.publicSharing.set(null);
+    this.sharingIsValid.set(null);
+  }
+
+  /**
+   * Returns the public info of the current sharing (null if the sharing is not valid).
+   * It is only loaded on navigation when the sharing key changes, so it might not be loaded yet
+   * (e.g.: the sharing key comes from the session user after a page reload).
+   */
+  public async getPublicSharing(): Promise<PublicSharingDTO | null> {
+    if (this.publicSharing() === null) {
+      await this.checkSharing();
+    }
+    return this.publicSharing();
+  }
+
+  /**
+   * Asks the server again whether the sharing is still valid (e.g. it might have been deleted or expired since).
+   * Returns its public info, or null if it is not valid anymore.
+   */
+  public async reloadPublicSharing(): Promise<PublicSharingDTO | null> {
+    await this.checkSharing();
+    return this.publicSharing();
+  }
+
   private async checkSharing(): Promise<void> {
     try {
-      this.sharingIsValid.next(null);
-      const sharing = await this.networkService.getJson<SharingDTOKey>(
-        '/share/' + this.getSharingKey() + '/key'
+      this.sharingIsValid.set(null);
+      const sharing = await this.networkService.getJson<PublicSharingDTO>(
+        '/share/' + this.getSharingKey() + '/publicInfo'
       );
-      this.sharingIsValid.next(sharing.sharingKey === this.getSharingKey());
+      const valid = sharing.sharingKey === this.getSharingKey();
+      this.sharingIsValid.set(valid);
+      if (valid) {
+        this.publicSharing.set(sharing);
+      } else {
+        this.publicSharing.set(null);
+      }
     } catch (e) {
-      this.sharingIsValid.next(false);
+      this.sharingIsValid.set(false);
+      this.publicSharing.set(null);
       console.error(e);
     }
   }

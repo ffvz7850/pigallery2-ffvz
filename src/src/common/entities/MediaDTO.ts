@@ -1,8 +1,20 @@
 import {DirectoryPathDTO} from './DirectoryDTO';
-import {PhotoDTO} from './PhotoDTO';
+import {PositionMetaData} from './PhotoDTO';
 import {FileDTO} from './FileDTO';
 import {SupportedFormats} from '../SupportedFormats';
 import {Utils} from '../Utils';
+
+export interface VideoProperties {
+  size: MediaDimension;
+  fileSize: number;
+  duration: number;
+  fps: number | null;
+  bitRate: number | null;
+}
+
+export interface LiveVideoInfo extends VideoProperties {
+  name: string;
+}
 
 export interface MediaDTO extends FileDTO {
   id: number;
@@ -10,6 +22,12 @@ export interface MediaDTO extends FileDTO {
   directory: DirectoryPathDTO;
   metadata: MediaMetadata;
   missingThumbnails?: number;
+  liveVideoPath?: string;
+  liveVideoInfo?: LiveVideoInfo;
+  /**
+   * How well the media matches the search, from 0 to 1 (the best match). Only extensions set it (SearchManager.search event).
+   */
+  relevance?: number;
 }
 
 export type RatingTypes = 0 | 1 | 2 | 3 | 4 | 5;
@@ -23,6 +41,8 @@ export interface MediaMetadata {
   rating?: RatingTypes;
   title?: string;
   caption?: string;
+  contentIdentifier?: string;
+  positionData?: PositionMetaData;
 }
 
 export interface MediaDimension {
@@ -32,15 +52,16 @@ export interface MediaDimension {
 
 export const MediaDTOUtils = {
   hasPositionData: (media: MediaDTO): boolean => {
+    const positionData = media.metadata.positionData;
     return (
-        !!(media as PhotoDTO).metadata.positionData &&
+        !!positionData &&
         !!(
-            (media as PhotoDTO).metadata.positionData.city ||
-            (media as PhotoDTO).metadata.positionData.state ||
-            (media as PhotoDTO).metadata.positionData.country ||
-            ((media as PhotoDTO).metadata.positionData.GPSData &&
-                (media as PhotoDTO).metadata.positionData.GPSData.latitude &&
-                (media as PhotoDTO).metadata.positionData.GPSData.longitude)
+            positionData.city ||
+            positionData.state ||
+            positionData.country ||
+            (positionData.GPSData &&
+                positionData.GPSData.latitude &&
+                positionData.GPSData.longitude)
         )
     );
   },

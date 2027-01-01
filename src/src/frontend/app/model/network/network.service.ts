@@ -1,27 +1,23 @@
-import {Injectable} from '@angular/core';
+import { Injectable, inject } from '@angular/core';
 import {HttpClient, HttpEvent, HttpEventType, HttpResponse} from '@angular/common/http';
 import {Message} from '../../../../common/entities/Message';
 import {LoadingBarService} from '@ngx-loading-bar/core';
-import {ErrorCodes, ErrorDTO} from '../../../../common/entities/Error';
+import {ErrorDTO} from '../../../../common/entities/Error';
 import {Config} from '../../../../common/config/public/Config';
-import {Utils} from '../../../../common/Utils';
 import {CustomHeaders} from '../../../../common/CustomHeaders';
 import {VersionService} from '../version.service';
 import {lastValueFrom, Observable, tap} from 'rxjs';
 
-@Injectable()
+@Injectable({providedIn: 'root'})
 export class NetworkService {
-  readonly apiBaseUrl = Utils.concatUrls(Config.Server.urlBase, Config.Server.apiPath);
-  private globalErrorHandlers: Array<(error: ErrorDTO) => boolean> = [];
+  private http = inject(HttpClient);
+  private loadingBarService = inject(LoadingBarService);
+  private versionService = inject(VersionService);
 
-  constructor(
-    private http: HttpClient,
-    private loadingBarService: LoadingBarService,
-    private versionService: VersionService
-  ) {
-  }
+  readonly apiBaseUrl = Config.Server.getApiUrl();
+  private globalErrorHandlers: ((error: ErrorDTO) => boolean)[] = [];
 
-  public static buildUrl(url: string, data?: { [key: string]: unknown }): string {
+  public static buildUrl(url: string, data?: Record<string, unknown>): string {
     if (data) {
       const keys = Object.getOwnPropertyNames(data);
       if (keys.length > 0) {
@@ -89,19 +85,21 @@ export class NetworkService {
       next: (event) => {
         if (event.type === HttpEventType.Response) {
           this.loadingBarService.useRef().complete();
-          if (event.headers.has(CustomHeaders.dataVersion)) {
-            this.versionService.onNewVersion(
-              event.headers.get(CustomHeaders.dataVersion)
-            );
+          const dataVersion = event.headers.get(CustomHeaders.dataVersion);
+          if (dataVersion !== null) {
+            this.versionService.onNewVersion(dataVersion);
           }
-          if (event.headers.has(CustomHeaders.appVersion)) {
-            this.versionService.onNewAppVersion(
-              event.headers.get(CustomHeaders.appVersion)
-            );
+          const appVersion = event.headers.get(CustomHeaders.appVersion);
+          if (appVersion !== null) {
+            this.versionService.onNewAppVersion(appVersion);
           }
         }
       },
       error: () => {
+        this.loadingBarService.useRef().complete();
+      },
+      // the upload was canceled
+      unsubscribe: () => {
         this.loadingBarService.useRef().complete();
       }
     }));
@@ -111,7 +109,7 @@ export class NetworkService {
     return this.callJson('put', url, data);
   }
 
-  public getJson<T>(url: string, query?: { [key: string]: any }): Promise<T> {
+  public getJson<T>(url: string, query?: Record<string, unknown>): Promise<T> {
     return this.callJson('get', NetworkService.buildUrl(url, query));
   }
 
@@ -135,23 +133,22 @@ export class NetworkService {
     const process = (res: HttpResponse<Message<T>>): T => {
       this.loadingBarService.useRef().complete();
       const msg = res.body;
-      if (res.headers.has(CustomHeaders.dataVersion)) {
-        this.versionService.onNewVersion(
-          res.headers.get(CustomHeaders.dataVersion)
-        );
+      const dataVersion = res.headers.get(CustomHeaders.dataVersion);
+      if (dataVersion !== null) {
+        this.versionService.onNewVersion(dataVersion);
       }
-      if (res.headers.has(CustomHeaders.appVersion)) {
-        this.versionService.onNewAppVersion(
-          res.headers.get(CustomHeaders.appVersion)
-        );
+      const appVersion = res.headers.get(CustomHeaders.appVersion);
+      if (appVersion !== null) {
+        this.versionService.onNewAppVersion(appVersion);
+      }
+      if (!msg) {
+        throw new Error('Empty response from the server');
       }
       if (msg.error) {
-        if (msg.error.code) {
-          (msg.error as any).title = ErrorCodes[msg.error.code];
-        }
         throw msg.error;
       }
-      return msg.result;
+      // the caller's T says whether the result can be null
+      return msg.result as T;
     };
 
     const err = <T>(error: T) => {
@@ -187,17 +184,25 @@ export class NetworkService {
     }
   }
 
+  /**
+   * Handle errors from the server.
+   * Also look at error.interceptor.ts
+   * @param error
+   * @private
+   */
   private handleError<T>(error: T): Promise<T> {
     if (typeof (error as ErrorDTO).code !== 'undefined') {
+      // being handled somewhere else (e.g.: not authenticated in the authentication service)
       for (const item of this.globalErrorHandlers) {
         if (item(error as ErrorDTO) === true) {
-          return;
+          // handled: the request resolves with undefined
+          return Promise.resolve(undefined as T);
         }
       }
       return Promise.reject(error);
     }
     // instead of just logging it to the console
-    console.error('error:', error);
     return Promise.reject((error as ErrorDTO).message || error || 'Server error');
   }
+
 }

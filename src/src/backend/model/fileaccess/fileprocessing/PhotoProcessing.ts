@@ -1,20 +1,30 @@
-import * as path from 'path';
-import {constants as fsConstants, promises as fsp} from 'fs';
-import * as os from 'os';
-import * as crypto from 'crypto';
+import * as path from 'node:path';
+import {constants as fsConstants, promises as fsp} from 'node:fs';
+import * as os from 'node:os';
+import * as crypto from 'node:crypto';
 import {ProjectPath} from '../../../ProjectPath';
 import {Config} from '../../../../common/config/private/Config';
 import {MediaRendererInput, PhotoWorker, SvgRendererInput, ThumbnailSourceType,} from '../PhotoWorker';
 import {ITaskExecuter, TaskExecuter} from '../TaskExecuter';
 import {FaceRegion, PhotoDTO} from '../../../../common/entities/PhotoDTO';
+import {MediaDTO, MediaDTOUtils} from '../../../../common/entities/MediaDTO';
 import {SupportedFormats} from '../../../../common/SupportedFormats';
 import {PersonEntry} from '../../database/enitites/person/PersonEntry';
 import {SVGIconConfig} from '../../../../common/config/public/ClientConfig';
 
 export class PhotoProcessing {
   private static initDone = false;
-  private static taskQue: ITaskExecuter<MediaRendererInput | SvgRendererInput, void> = null;
+  private static taskQueInstance: ITaskExecuter<MediaRendererInput | SvgRendererInput, void> | null = null;
+
+  private static get taskQue(): ITaskExecuter<MediaRendererInput | SvgRendererInput, void> {
+    if (!this.taskQueInstance) {
+      throw new Error('PhotoProcessing is not initialized');
+    }
+    return this.taskQueInstance;
+  }
   private static readonly CONVERTED_EXTENSION = '.webp';
+  /** cs: smart chroma subsampling. Always on, it stays in the name to keep the already generated files valid. */
+  private static readonly CONVERTED_POSTFIX = 'cs' + PhotoProcessing.CONVERTED_EXTENSION;
 
   public static init(): void {
     if (this.initDone === true) {
@@ -23,14 +33,14 @@ export class PhotoProcessing {
 
     Config.Media.Photo.concurrentThumbnailGenerations = Math.max(
       1,
-      os.cpus().length - 1
+      os.availableParallelism() - 1
     );
 
     if (Config.Media.Photo.concurrentThumbnailGenerationsLimit > 0) {
       Config.Media.Photo.concurrentThumbnailGenerations = Math.min(Config.Media.Photo.concurrentThumbnailGenerations, Config.Media.Photo.concurrentThumbnailGenerationsLimit);
     }
 
-    this.taskQue = new TaskExecuter(
+    this.taskQueInstance = new TaskExecuter(
       Config.Media.Photo.concurrentThumbnailGenerations,
       (input): Promise<void> => PhotoWorker.render(input)
     );
@@ -38,11 +48,24 @@ export class PhotoProcessing {
     this.initDone = true;
   }
 
+  /**
+   * The face region that the thumbnail of the person is cut out of.
+   * Undefined if the person has no thumbnail: they are only on videos, or on photos without a face region.
+   */
+  public static getSampleFace(person: PersonEntry): FaceRegion | undefined {
+    return person.cache.sampleRegion?.media.metadata.faces?.find(f => f.name === person.name && f.box);
+  }
+
   public static async generatePersonThumbnail(
     person: PersonEntry
   ): Promise<string> {
     // load parameters
-    const photo: PhotoDTO = person.cache.sampleRegion.media;
+    const sampleRegion = person.cache.sampleRegion;
+    const faceRegion = PhotoProcessing.getSampleFace(person);
+    if (!sampleRegion || !faceRegion?.box) {
+      throw new Error('No face region for person: ' + person.name);
+    }
+    const photo: PhotoDTO = sampleRegion.media;
     const mediaPath = path.join(
       ProjectPath.ImageFolder,
       photo.directory.path,
@@ -50,7 +73,7 @@ export class PhotoProcessing {
       photo.name
     );
     const size: number = Config.Media.Photo.personThumbnailSize;
-    const faceRegion = person.cache.sampleRegion.media.metadata.faces.find(f => f.name === person.name);
+    const box = faceRegion.box;
     // generate thumbnail path
     const thPath = PhotoProcessing.generatePersonThumbnailPath(
       mediaPath,
@@ -62,20 +85,38 @@ export class PhotoProcessing {
     try {
       await fsp.access(thPath, fsConstants.R_OK);
       return thPath;
-    } catch (e) {
+    } catch {
       // ignoring errors
     }
 
     const margin = {
       x: Math.round(
-        faceRegion.box.width *
+        box.width *
         Config.Media.Photo.personFaceMargin
       ),
       y: Math.round(
-        faceRegion.box.height *
+        box.height *
         Config.Media.Photo.personFaceMargin
       ),
     };
+    const cut = {
+      left: Math.round(
+        Math.max(0, box.left - margin.x / 2)
+      ),
+      top: Math.round(
+        Math.max(0, box.top - margin.y / 2)
+      ),
+      width: box.width + margin.x,
+      height: box.height + margin.y,
+    };
+    cut.width = Math.min(
+      cut.width,
+      photo.metadata.size.width - cut.left
+    );
+    cut.height = Math.min(
+      cut.height,
+      photo.metadata.size.height - cut.top
+    );
 
     // run on other thread
     const input = {
@@ -84,28 +125,10 @@ export class PhotoProcessing {
       size,
       outPath: thPath,
       makeSquare: false,
-      cut: {
-        left: Math.round(
-          Math.max(0, faceRegion.box.left - margin.x / 2)
-        ),
-        top: Math.round(
-          Math.max(0, faceRegion.box.top - margin.y / 2)
-        ),
-        width: faceRegion.box.width + margin.x,
-        height: faceRegion.box.height + margin.y,
-      },
+      cut,
       useLanczos3: Config.Media.Photo.useLanczos3,
       quality: Config.Media.Photo.quality,
-      smartSubsample: Config.Media.Photo.smartSubsample,
     } as MediaRendererInput;
-    input.cut.width = Math.min(
-      input.cut.width,
-      photo.metadata.size.width - input.cut.left
-    );
-    input.cut.height = Math.min(
-      input.cut.height,
-      photo.metadata.size.height - input.cut.top
-    );
 
     await fsp.mkdir(ProjectPath.FacesFolder, {recursive: true});
     await PhotoProcessing.taskQue.execute(input);
@@ -113,23 +136,37 @@ export class PhotoProcessing {
   }
 
   public static generateConvertedPath(mediaPath: string, size: number): string {
-    const file = path.basename(mediaPath);
-    const animated = Config.Media.Photo.animateGif && path.extname(mediaPath).toLowerCase() == '.gif';
     return path.join(
-      ProjectPath.TranscodedFolder,
-      ProjectPath.getRelativePathToImages(path.dirname(mediaPath)),
-      file + '_' + size + 'q' + Config.Media.Photo.quality +
-      (animated ? 'anim' : '') +
-      (Config.Media.Photo.smartSubsample ? 'cs' : '') +
-      PhotoProcessing.CONVERTED_EXTENSION
+      PhotoProcessing.generateConvertedFolder(path.dirname(mediaPath)),
+      PhotoProcessing.generateConvertedName(path.basename(mediaPath), size)
     );
+  }
+
+  /**
+   * The folder of the converted files of a media folder
+   */
+  public static generateConvertedFolder(mediaFolder: string): string {
+    return path.join(ProjectPath.TranscodedFolder, ProjectPath.getRelativePathToImages(mediaFolder));
+  }
+
+  /**
+   * The name of the converted file in its folder
+   */
+  public static generateConvertedName(mediaName: string, size: number): string {
+    const animated = Config.Media.Photo.animateGif && path.extname(mediaName).toLowerCase() == '.gif';
+    return mediaName + '_' + size + 'q' + Config.Media.Photo.quality +
+      (animated ? 'anim' : '') +
+      PhotoProcessing.CONVERTED_POSTFIX;
   }
 
   public static generatePersonThumbnailPath(
     mediaPath: string,
-    faceRegion: FaceRegion,
+    faceRegion: FaceRegion | undefined,
     size: number
   ): string {
+    if (!faceRegion?.box) {
+      throw new Error('No face region to generate a person thumbnail for: ' + mediaPath);
+    }
     return path.join(
       ProjectPath.FacesFolder,
       crypto
@@ -213,26 +250,14 @@ export class PhotoProcessing {
     }
 
 
-    if (Config.Media.Photo.smartSubsample) {
-      if (convertedPath.substring(
-        nextIndex,
-        nextIndex + 2
-      ) != 'cs') {
-        return false;
-      }
-      nextIndex += 2;
-    }
-
-    if (convertedPath.substring(
-      nextIndex
-    ).toLowerCase() !== path.extname(convertedPath)) {
+    if (convertedPath.substring(nextIndex) !== PhotoProcessing.CONVERTED_POSTFIX) {
       return false;
     }
 
 
     try {
       await fsp.access(origFilePath, fsConstants.R_OK);
-    } catch (e) {
+    } catch {
       return false;
     }
 
@@ -251,12 +276,24 @@ export class PhotoProcessing {
     try {
       await fsp.access(outPath, fsConstants.R_OK);
       return true;
-    } catch (e) {
+    } catch {
       // ignoring errors
     }
     return false;
   }
 
+
+  /**
+   * The thumbnail of a photo or video of the gallery, generated if it is missing. Returns its absolute path.
+   */
+  public static async generateMediaThumbnail(media: MediaDTO, size: number): Promise<string> {
+    return await PhotoProcessing.generateThumbnail(
+      path.join(ProjectPath.ImageFolder, media.directory.path, media.directory.name, media.name),
+      size,
+      MediaDTOUtils.isPhoto(media) ? ThumbnailSourceType.Photo : ThumbnailSourceType.Video,
+      false
+    );
+  }
 
   public static async generateThumbnail(
     mediaPath: string,
@@ -271,7 +308,7 @@ export class PhotoProcessing {
     try {
       await fsp.access(outPath, fsConstants.R_OK);
       return outPath;
-    } catch (e) {
+    } catch {
       // ignoring errors
     }
 
@@ -284,12 +321,11 @@ export class PhotoProcessing {
       makeSquare,
       useLanczos3: Config.Media.Photo.useLanczos3,
       quality: Config.Media.Photo.quality,
-      smartSubsample: Config.Media.Photo.smartSubsample,
       sharpOptions: Config.Media.Photo.sharpOptions,
       animate: Config.Media.Photo.animateGif
     } as MediaRendererInput;
 
-    const outDir = path.dirname(input.outPath);
+    const outDir = path.dirname(outPath);
 
     await fsp.mkdir(outDir, {recursive: true});
     await this.taskQue.execute(input);
@@ -306,11 +342,22 @@ export class PhotoProcessing {
     outPath: string,
     color = '#000'
   ): Promise<string> {
+    const size = 256;
+    return this.renderSVGString(`<svg fill="${color}" width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg"
+viewBox="${svgIcon.viewBox || '0 0 512 512'}">d="${svgIcon.items}</svg>`, size, outPath);
+  }
 
-    // Generate hash from SVG content and color to create unique filename
+  /**
+   * Renders the svg to a size x size png. The file name gets the hash of the svg, so a changed svg is a new file.
+   */
+  public static async renderSVGString(
+    svgString: string,
+    size: number,
+    outPath: string
+  ): Promise<string> {
     const contentHash = crypto
       .createHash('md5')
-      .update(JSON.stringify(svgIcon) + color)
+      .update(svgString + size)
       .digest('hex')
       .substring(0, 8);
 
@@ -320,30 +367,27 @@ export class PhotoProcessing {
     const dir = path.dirname(outPath);
     const hashedOutPath = path.join(dir, `${baseName}_${contentHash}${ext}`);
 
-    // check if file already exist
+    // check if the file already exists
     try {
       await fsp.access(hashedOutPath, fsConstants.R_OK);
       return hashedOutPath;
-    } catch (e) {
+    } catch {
       // ignoring errors
     }
 
-    const size = 256;
     // run on other thread
     const input = {
       type: ThumbnailSourceType.Photo,
-      svgString: `<svg fill="${color}" width="${size}" height="${size}" xmlns="http://www.w3.org/2000/svg"
-viewBox="${svgIcon.viewBox || '0 0 512 512'}">d="${svgIcon.items}</svg>`,
+      svgString,
       size: size,
       outPath: hashedOutPath,
       makeSquare: false,
       animate: false,
       useLanczos3: Config.Media.Photo.useLanczos3,
       quality: Config.Media.Photo.quality,
-      smartSubsample: Config.Media.Photo.smartSubsample,
     } as SvgRendererInput;
 
-    const outDir = path.dirname(input.outPath);
+    const outDir = path.dirname(hashedOutPath);
 
     await fsp.mkdir(outDir, {recursive: true});
     await this.taskQue.execute(input);

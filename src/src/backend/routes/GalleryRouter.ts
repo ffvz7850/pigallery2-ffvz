@@ -3,7 +3,6 @@ import {Express, Request, Response} from 'express';
 import {GalleryMWs} from '../middlewares/GalleryMWs';
 import {RenderingMWs} from '../middlewares/RenderingMWs';
 import {ThumbnailGeneratorMWs} from '../middlewares/thumbnail/ThumbnailGeneratorMWs';
-import {MemoryPreviewMWs} from '../middlewares/thumbnail/MemoryPreviewMWs';
 import {UserRoles} from '../../common/entities/UserDTO';
 import {ThumbnailSourceType} from '../model/fileaccess/PhotoWorker';
 import {VersionMWs} from '../middlewares/VersionMWs';
@@ -11,6 +10,7 @@ import {SupportedFormats} from '../../common/SupportedFormats';
 import {ServerTimingMWs} from '../middlewares/ServerTimingMWs';
 import {MetaFileMWs} from '../middlewares/MetaFileMWs';
 import {Config} from '../../common/config/private/Config';
+import {MemoryPreviewMWs} from '../middlewares/thumbnail/MemoryPreviewMWs';
 
 export class GalleryRouter {
   public static route(app: Express): void {
@@ -33,6 +33,19 @@ export class GalleryRouter {
   }
 
   /**
+   * Path of a media file route: `<apiPath>/gallery/content/<mediaPath>.<format><suffix>`.
+   * Express 5 (path-to-regexp 8) has no regex params, so it is a RegExp; its named groups become the params.
+   * As before, the format is case-insensitive and mediaPath is decoded as a whole (`%2F` is a '/').
+   * @param formats file extensions without the dot
+   * @param suffix RegExp source after the file name (e.g. '/icon')
+   */
+  private static mediaRoute(formats: string[], suffix = ''): RegExp {
+    const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp('^' + escape(Config.Server.apiPath + '/gallery/content/') +
+      '(?<mediaPath>.*\\.(?:' + formats.map(escape).join('|') + '))' + suffix + '\\/?$', 'i');
+  }
+
+  /**
    * 竖图流关闭时清空「临时预览档」的内存缓存（见 MemoryPreviewMWs）。
    * 用 GET 而不是 DELETE：它只清进程内内存、不碰任何数据，避开 CSRF 拦截更省事。
    */
@@ -51,11 +64,13 @@ export class GalleryRouter {
 
   protected static addDirectoryList(app: Express): void {
     app.get(
-      [Config.Server.apiPath + '/gallery/content/:directory(*)', Config.Server.apiPath + '/gallery/', Config.Server.apiPath + '/gallery//'],
+      [Config.Server.apiPath + '/gallery/content/{*directory}', Config.Server.apiPath + '/gallery/', Config.Server.apiPath + '/gallery/{/}'],
       // common part
       AuthenticationMWs.authenticate,
-      AuthenticationMWs.authorise(UserRoles.Guest), //sharing user can only go through search. They can't just wander through the whole gallery
+      // sharing users can only list the directories of the sharing
+      AuthenticationMWs.authorise(UserRoles.LimitedGuest),
       AuthenticationMWs.normalizePathParam('directory'),
+      AuthenticationMWs.authoriseDirectory('directory'),
       VersionMWs.injectGalleryVersion,
 
       // specific part
@@ -69,7 +84,7 @@ export class GalleryRouter {
 
   protected static addDirectoryZip(app: Express): void {
     app.get(
-      [Config.Server.apiPath + '/gallery/zip/:searchQueryDTO(*)'],
+      [Config.Server.apiPath + '/gallery/zip/{*searchQueryDTO}'],
       // common part
       AuthenticationMWs.authenticate,
       AuthenticationMWs.authorise(UserRoles.LimitedGuest),
@@ -84,9 +99,7 @@ export class GalleryRouter {
   protected static addGetImage(app: Express): void {
     app.get(
       [
-        Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-        SupportedFormats.Photos.join('|') +
-        '))',
+        GalleryRouter.mediaRoute(SupportedFormats.Photos),
       ],
       // common part
       AuthenticationMWs.authenticate,
@@ -103,9 +116,7 @@ export class GalleryRouter {
   protected static addGetVideo(app: Express): void {
     app.get(
       [
-        Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-        SupportedFormats.Videos.join('|') +
-        '))',
+        GalleryRouter.mediaRoute(SupportedFormats.Videos),
       ],
       // common part
       AuthenticationMWs.authenticate,
@@ -122,9 +133,7 @@ export class GalleryRouter {
   protected static addGetBestFitVideo(app: Express): void {
     app.get(
       [
-        Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-        SupportedFormats.Videos.join('|') +
-        '))/bestFit',
+        GalleryRouter.mediaRoute(SupportedFormats.Videos, '/bestFit'),
       ],
       // common part
       AuthenticationMWs.authenticate,
@@ -135,16 +144,14 @@ export class GalleryRouter {
       GalleryMWs.loadFile,
       GalleryMWs.loadBestFitVideo,
       ServerTimingMWs.addServerTiming,
-      RenderingMWs.renderFile
+      RenderingMWs.renderFileNoCache
     );
   }
 
   protected static addGetMetaFile(app: Express): void {
     app.get(
       [
-        Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-        SupportedFormats.MetaFiles.join('|') +
-        '))',
+        GalleryRouter.mediaRoute(SupportedFormats.MetaFiles),
       ],
       // common part
       AuthenticationMWs.authenticate,
@@ -161,9 +168,7 @@ export class GalleryRouter {
   protected static addGetBestFitMetaFile(app: Express): void {
     app.get(
       [
-        Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-        SupportedFormats.MetaFiles.join('|') +
-        '))/bestFit',
+        GalleryRouter.mediaRoute(SupportedFormats.MetaFiles, '/bestFit'),
       ],
       // common part
       AuthenticationMWs.authenticate,
@@ -174,7 +179,7 @@ export class GalleryRouter {
       GalleryMWs.loadFile,
       MetaFileMWs.compressGPX,
       ServerTimingMWs.addServerTiming,
-      RenderingMWs.renderFile
+      RenderingMWs.renderFileNoCache
     );
   }
 
@@ -191,7 +196,7 @@ export class GalleryRouter {
       GalleryMWs.getRandomImage,
       GalleryMWs.loadFile,
       ServerTimingMWs.addServerTiming,
-      RenderingMWs.renderFile
+      RenderingMWs.renderFileNoStore
     );
   }
 
@@ -202,9 +207,7 @@ export class GalleryRouter {
    */
   protected static addGetResizedPhoto(app: Express): void {
     app.get(
-      Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-      SupportedFormats.Photos.join('|') +
-      '))/:size',
+      GalleryRouter.mediaRoute(SupportedFormats.Photos, '/(?<size>[^/]+?)'),
       // common part
       AuthenticationMWs.authenticate,
       AuthenticationMWs.normalizePathParam('mediaPath'),
@@ -220,9 +223,7 @@ export class GalleryRouter {
 
   protected static addGetVideoThumbnail(app: Express): void {
     app.get(
-      Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-      SupportedFormats.Videos.join('|') +
-      '))/:size',
+      GalleryRouter.mediaRoute(SupportedFormats.Videos, '/(?<size>[^/]+?)'),
       // common part
       AuthenticationMWs.authenticate,
       AuthenticationMWs.normalizePathParam('mediaPath'),
@@ -238,9 +239,7 @@ export class GalleryRouter {
 
   protected static addGetVideoIcon(app: Express): void {
     app.get(
-      Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-      SupportedFormats.Videos.join('|') +
-      '))/icon',
+      GalleryRouter.mediaRoute(SupportedFormats.Videos, '/icon'),
       // common part
       AuthenticationMWs.authenticate,
       AuthenticationMWs.normalizePathParam('mediaPath'),
@@ -256,9 +255,7 @@ export class GalleryRouter {
 
   protected static addGetImageIcon(app: Express): void {
     app.get(
-      Config.Server.apiPath + '/gallery/content/:mediaPath(*\\.(' +
-      SupportedFormats.Photos.join('|') +
-      '))/icon',
+      GalleryRouter.mediaRoute(SupportedFormats.Photos, '/icon'),
       // common part
       AuthenticationMWs.authenticate,
       AuthenticationMWs.normalizePathParam('mediaPath'),
@@ -274,9 +271,11 @@ export class GalleryRouter {
 
   protected static addSearch(app: Express): void {
     app.get(
-      Config.Server.apiPath + '/search/:searchQueryDTO(*)',
+      Config.Server.apiPath + '/search/{*searchQueryDTO}',
       // common part
       AuthenticationMWs.authenticate,
+      // LimitedGuest is allowed, as search based sharings are rendered through this endpoint.
+      // Their results are limited to the sharing by the user's projection.
       AuthenticationMWs.authorise(UserRoles.LimitedGuest),
       VersionMWs.injectGalleryVersion,
 
@@ -292,10 +291,11 @@ export class GalleryRouter {
 
   protected static addAutoComplete(app: Express): void {
     app.get(
-      Config.Server.apiPath + '/autocomplete/:value(*)',
+      Config.Server.apiPath + '/autocomplete/{*value}',
       // common part
       AuthenticationMWs.authenticate,
-      AuthenticationMWs.authorise(UserRoles.LimitedGuest),
+      // sharing users (LimitedGuest) can't search, so they don't need autocomplete either
+      AuthenticationMWs.authorise(UserRoles.Guest),
       VersionMWs.injectGalleryVersion,
 
       // specific part

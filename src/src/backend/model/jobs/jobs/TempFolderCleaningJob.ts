@@ -1,6 +1,6 @@
 import {DefaultsJobs} from '../../../../common/entities/job/JobDTO';
-import * as path from 'path';
-import * as fs from 'fs';
+import * as path from 'node:path';
+import * as fs from 'node:fs';
 import {Job} from './Job';
 import {ProjectPath} from '../../../ProjectPath';
 import {GPXProcessing} from '../../fileaccess/fileprocessing/GPXProcessing';
@@ -10,7 +10,7 @@ import { DynamicConfig } from '../../../../common/entities/DynamicConfig';
 
 export class TempFolderCleaningJob extends Job {
   public readonly Name = DefaultsJobs[DefaultsJobs['Temp Folder Cleaning']];
-  public readonly ConfigTemplate: DynamicConfig[] = null;
+  public readonly ConfigTemplate: DynamicConfig[] = [];
   public readonly Supported: boolean = true;
   directoryQueue: string[] = [];
   private tempRootCleaned = false;
@@ -21,7 +21,7 @@ export class TempFolderCleaningJob extends Job {
     this.directoryQueue.push(ProjectPath.TranscodedFolder);
   }
 
-  get LOG_TAG(): string {
+  override get LOG_TAG(): string {
     return '[TempFolderCleaningJob]';
   }
 
@@ -49,7 +49,7 @@ export class TempFolderCleaningJob extends Job {
     try {
       await fs.promises.access(originalPath);
       return true;
-    } catch (e) {
+    } catch {
       // ignoring errors
     }
     return false;
@@ -84,9 +84,21 @@ export class TempFolderCleaningJob extends Job {
 
   protected async stepConvertedDirectory(): Promise<boolean> {
     const filePath = this.directoryQueue.shift();
-    const stat = await fs.promises.stat(filePath);
-
+    if (filePath === undefined) {
+      this.Progress.Left = 0;
+      return false;
+    }
     this.Progress.Left = this.directoryQueue.length;
+    let stat: fs.Stats;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw e;
+      }
+      // it was listed, but it is gone by now, e.g. the temporary file of a finished thumbnail
+      return true;
+    }
     if (stat.isDirectory()) {
       if ((await this.isValidDirectory(filePath)) === false) {
         this.Progress.log('processing: ' + filePath);

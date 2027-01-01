@@ -1,6 +1,6 @@
 import {ObjectManagers} from '../../ObjectManagers';
-import * as path from 'path';
-import * as fs from 'fs';
+import * as path from 'node:path';
+import * as fs from 'node:fs';
 import {Job} from './Job';
 import {DefaultsJobs} from '../../../../common/entities/job/JobDTO';
 import {JobProgressStates} from '../../../../common/entities/job/JobProgressDTO';
@@ -13,7 +13,7 @@ import {DynamicConfig} from '../../../../common/entities/DynamicConfig';
 
 
 export class IndexingJob<
-  S extends { indexChangesOnly: boolean } = { indexChangesOnly: boolean }
+  S extends { indexChangesOnly: boolean, folder?: string } = { indexChangesOnly: boolean, folder?: string }
 > extends Job<S> {
   public readonly Name = DefaultsJobs[DefaultsJobs.Indexing];
   directoriesToIndex: string[] = [];
@@ -25,9 +25,16 @@ export class IndexingJob<
       description: backendTexts.indexChangesOnly.description,
       defaultValue: true,
     },
+    {
+      id: 'folder',
+      type: 'string',
+      name: backendTexts.indexingFolder.name,
+      description: backendTexts.indexingFolder.description,
+      defaultValue: '',
+    },
   ];
 
-  get LOG_TAG(): string {
+  override get LOG_TAG(): string {
     return '[IndexingJob]';
   }
 
@@ -37,21 +44,27 @@ export class IndexingJob<
 
   protected async init(): Promise<void> {
     this.directoriesToIndex = [];
-    this.directoriesToIndex.push('/');
+    const folder = this.config.folder || '';
+    if (!ProjectPath.resolveInImageFolder(folder)) {
+      this.Progress.log('Skipping. Folder is outside of the image folder: ' + folder);
+      this.Progress.Skipped++;
+      return;
+    }
+    this.directoriesToIndex.push(path.join('/', folder));
   }
 
   protected async step(): Promise<boolean> {
-    if (this.directoriesToIndex.length === 0) {
+    const directory = this.directoriesToIndex.shift();
+    if (directory === undefined) {
       if (ObjectManagers.getInstance().IndexingManager.IsSavingInProgress) {
         await ObjectManagers.getInstance().IndexingManager.SavingReady;
       }
       this.Progress.Left = 0;
       return false;
     }
-    const directory = this.directoriesToIndex.shift();
     this.Progress.Left = this.directoriesToIndex.length;
 
-    let scanned: ParentDirectoryDTO<FileDTO>;
+    let scanned: ParentDirectoryDTO<FileDTO> | null = null;
     let dirChanged = true;
 
     try {

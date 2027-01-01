@@ -1,21 +1,30 @@
-import * as fs from 'fs';
-import * as path from 'path';
+import {ReIndexingSensitivity} from '../../../../../src/common/config/Enums';
+import fs from 'node:fs';
+import * as path from 'node:path';
 import {DBTestHelper} from '../../../DBTestHelper';
-import {GalleryManager} from '../../../../../src/backend/model/database/GalleryManager';
-import {ParentDirectoryDTO} from '../../../../../src/common/entities/DirectoryDTO';
-import {Connection} from 'typeorm';
-import {SessionContext} from '../../../../../src/backend/model/SessionContext';
-import {SearchQueryTypes, TextSearch, TextSearchQueryMatchTypes} from '../../../../../src/common/entities/SearchQueryDTO';
+import {GalleryManager, ListingStats} from '../../../../../src/backend/model/database/GalleryManager';
+import {ProjectedDirectoryCacheEntity} from '../../../../../src/backend/model/database/enitites/ProjectedDirectoryCacheEntity';
+import {DirectoryBaseDTO, DirectoryDTOUtils, ParentDirectoryDTO} from '../../../../../src/common/entities/DirectoryDTO';
+import {DataSource} from 'typeorm';
+import {SessionUser, SessionContext} from '../../../../../src/backend/model/SessionContext';
+import {
+  DirectorySearch,
+  SearchQueryTypes,
+  TextSearch,
+  TextSearchQueryMatchTypes
+} from '../../../../../src/common/entities/SearchQueryDTO';
 import {ObjectManagers} from '../../../../../src/backend/model/ObjectManagers';
 import {SQLConnection} from '../../../../../src/backend/model/database/SQLConnection';
 import {Config} from '../../../../../src/common/config/private/Config';
-import {ReIndexingSensitivity} from '../../../../../src/common/config/private/PrivateConfig';
+import {DirectorySearchConfig} from '../../../../../src/common/config/private/PrivateConfig';
+import {UserRoles} from '../../../../../src/common/entities/UserDTO';
+import {UserEntity} from '../../../../../src/backend/model/database/enitites/UserEntity';
+import {SharingEntity} from '../../../../../src/backend/model/database/enitites/SharingEntity';
 import {IndexingManager} from '../../../../../src/backend/model/database/IndexingManager';
-import {ProjectedDirectoryCacheEntity} from '../../../../../src/backend/model/database/enitites/ProjectedDirectoryCacheEntity';
+import {TestHelper} from '../../../../TestHelper';
+import {Utils} from '../../../../../src/common/Utils';
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const deepEqualInAnyOrder = require('deep-equal-in-any-order');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const chai = require('chai');
 
 chai.use(deepEqualInAnyOrder);
@@ -34,34 +43,32 @@ describe = DBTestHelper.describe();
 
 class GalleryManagerTest extends GalleryManager {
 
-  public async getDirIdAndTime(connection: Connection, directoryName: string, directoryParent: string) {
+  public override async getDirIdAndTime(connection: DataSource, directoryName: string, directoryParent: string) {
     return super.getDirIdAndTime(connection, directoryName, directoryParent);
   }
 
-  public async getParentDirFromId(connection: Connection, session: SessionContext, dir: number): Promise<ParentDirectoryDTO> {
-    return super.getParentDirFromId(connection, session, dir);
+  public override async getParentDirFromId(connection: DataSource, session: SessionContext, dir: number, withMetaFiles = true): Promise<ParentDirectoryDTO> {
+    return super.getParentDirFromId(connection, session, dir, withMetaFiles);
   }
 }
 
 describe('GalleryManager', (sqlHelper: DBTestHelper) => {
+  before(TestHelper.resetConfig);
   describe = tmpDescribe;
 
   let galleryManager: GalleryManagerTest;
-  let connection: Connection;
+  let connection: DataSource;
 
   before(async () => {
     await sqlHelper.initDB();
     await sqlHelper.setUpTestGallery();
-    await ObjectManagers.getInstance().init();
     connection = await SQLConnection.getConnection();
     galleryManager = new GalleryManagerTest();
   });
 
-  after(async () => {
-    await sqlHelper.clearDB();
-  });
+  after(sqlHelper.clearDB);
 
-  describe('Projection Query Tests', () => {
+  describe('Projection Query Tests', async () => {
 
     it('should return all media when no projection query is provided', async () => {
       // Setup a session with no projection query
@@ -72,7 +79,7 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
       const dirInfo = await galleryManager.getDirIdAndTime(connection, sqlHelper.testGalleyEntities.dir.name, sqlHelper.testGalleyEntities.dir.path);
       expect(dirInfo).to.not.be.null;
 
-      const directory = await galleryManager.getParentDirFromId(connection, session, dirInfo.id);
+      const directory = await galleryManager.getParentDirFromId(connection, session, dirInfo!.id);
 
       // Verify that all media is returned
       expect(directory.media).to.not.be.empty;
@@ -99,7 +106,7 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
       expect(dirInfo).to.not.be.null;
 
       // Get the directory contents with filtering
-      const directory = await galleryManager.getParentDirFromId(connection, session, dirInfo.id);
+      const directory = await galleryManager.getParentDirFromId(connection, session, dirInfo!.id);
 
       // Verify that only media matching the query is returned
       expect(directory.media).to.not.be.undefined;
@@ -131,7 +138,7 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
       const dirInfo = await galleryManager.getDirIdAndTime(connection, sqlHelper.testGalleyEntities.dir.name, sqlHelper.testGalleyEntities.dir.path);
       expect(dirInfo).to.not.be.null;
 
-      const directory = await galleryManager.getParentDirFromId(connection, session, dirInfo.id);
+      const directory = await galleryManager.getParentDirFromId(connection, session, dirInfo!.id);
 
       // The directory itself should still be returned
       expect(directory).to.not.be.undefined;
@@ -143,7 +150,7 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
 
     });
 
-    it('blocks child directory when blockQuery contains normal directory search', async () => {
+    it('does not hide child directory when the media blockQuery contains a directory search', async () => {
       const root = sqlHelper.testGalleyEntities.dir;
       const child = sqlHelper.testGalleyEntities.subDir;
 
@@ -159,18 +166,18 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
       } as any);
 
       const dirInfo = await galleryManager.getDirIdAndTime(connection, root.name, root.path);
-      const directory = await galleryManager.getParentDirFromId(connection, session, dirInfo.id);
+      const directory = await galleryManager.getParentDirFromId(connection, session, dirInfo!.id);
 
-      expect(((await galleryManager.getParentDirFromId(connection, DBTestHelper.defaultSession, dirInfo.id)).directories || [])
-        .map(d => d.name)).to.include(child.name);
-      expect(((await galleryManager.getParentDirFromId(connection, session, dirInfo.id)).directories || [])
-        .map(d => d.name)).to.not.include(child.name);
+      // the media of the child are blocked, but the directory itself is only hidden by the directory block list
+      expect((directory.directories || []).map(d => d.name)).to.include(child.name);
+      const childInfo = await galleryManager.getDirIdAndTime(connection, child.name, child.path);
+      expect((await galleryManager.getParentDirFromId(connection, session, childInfo!.id)).media).to.deep.equal([]);
 
     });
   });
 
 
-  describe('GalleryManager.listDirectory - reindexing severities and projection behavior', () => {
+  describe('GalleryManager.listDirectory - reindexing severities and projection behavior',async () => {
     const origStatSync = fs.statSync;
 
     let gm: GalleryManagerTest;
@@ -183,7 +190,7 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
 
     beforeEach(() => {
       // Reset config defaults that matter for tests
-      Config.loadSync();
+      sqlHelper.resetConfig();
 
       gm = new GalleryManagerTest();
       sessionNoProj = new SessionContext();
@@ -365,23 +372,20 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
       expect(calledArgs[1]).to.equal(true);
     });
   });
-  describe('GalleryManager authorisation', () => {
+  describe('GalleryManager authorisation', async () => {
 
     let gm: GalleryManager;
 
     before(async () => {
       await sqlHelper.initDB();
       await sqlHelper.setUpTestGallery();
-      await ObjectManagers.getInstance().init();
       gm = new GalleryManager();
     });
 
-    after(async () => {
-      await sqlHelper.clearDB();
-    });
+    after(sqlHelper.clearDB);
 
 
-    describe('authoriseMedia', () => {
+    describe('authoriseMedia', async () => {
       it('returns true without projection', async () => {
         const session = new SessionContext();
         const root = sqlHelper.testGalleyEntities.dir;
@@ -449,7 +453,7 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
       });
     });
 
-    describe('authoriseMetaFile', () => {
+    describe('authoriseMetaFile', async () => {
       it('returns true without projection', async () => {
         const session = new SessionContext();
         const root = sqlHelper.testGalleyEntities.dir;
@@ -473,7 +477,7 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
         expect(await gm.authoriseMetaFile(session, metaPath)).to.equal(true);
       });
 
-      it('denies directory that has no matching media under projection', async () => {
+      it('allows directory without matching media, metafiles belong to the directory', async () => {
         const searchQuery = {
           type: SearchQueryTypes.file_name,
           value: 'photo1',
@@ -486,32 +490,359 @@ describe('GalleryManager', (sqlHelper: DBTestHelper) => {
 
         const subDir = sqlHelper.testGalleyEntities.subDir; // contains Photo3_*.jpg
         const metaPath = path.join(subDir.path, subDir.name, 'info.md');
-        expect(await gm.authoriseMetaFile(session, metaPath)).to.equal(false);
+        expect(await gm.authoriseMetaFile(session, metaPath)).to.equal(true);
+      });
+
+      it('denies directory that is blocked by the directory block list', async () => {
+        const subDir = sqlHelper.testGalleyEntities.subDir;
+        const session = await ObjectManagers.getInstance().SessionManager.buildContext({
+          blockDirectoryList: [{type: SearchQueryTypes.directory, value: subDir.name, matchType: TextSearchQueryMatchTypes.exact_match}],
+          overrideAllowBlockList: true,
+        } as any);
+
+        expect(await gm.authoriseMetaFile(session, path.join(subDir.path, subDir.name, 'info.md'))).to.equal(false);
+        const root = sqlHelper.testGalleyEntities.dir;
+        expect(await gm.authoriseMetaFile(session, path.join(root.path, root.name, 'README.md'))).to.equal(true);
+      });
+
+      it('denies server side only files', async () => {
+        const session = new SessionContext();
+        for (const name of [
+          '.saved_searches.pg2conf',
+          '.SAVED_SEARCHES.pg2conf',
+          '.saved_searches.PG2CONF',
+          '.\u017faved_searches.pg2conf', // long s: equals 's' on APFS
+          '.saved\u200c_searches.pg2conf' // zero width character: ignored by HFS+
+        ]) {
+          expect(await gm.authoriseMetaFile(session, name), name).to.equal(false);
+          expect(await gm.authoriseMetaFile(session, path.join('sub dir', name)), 'sub dir/' + name).to.equal(false);
+        }
+      });
+
+      it('allows the other .pg2conf files', async () => {
+        const session = new SessionContext();
+        for (const name of ['.order_random.pg2conf', '.uploader.pg2conf', 'saved_searches.pg2conf', 'constructor']) {
+          expect(await gm.authoriseMetaFile(session, path.join('sub dir', name)), name).to.equal(true);
+        }
       });
     });
   });
 
-  describe('Cache optimization tests', () => {
+  describe('Cache optimization tests', async () => {
     before(async () => {
       await sqlHelper.initDB();
       await sqlHelper.setUpTestGallery();
-      await ObjectManagers.getInstance().init();
     });
 
-    after(async () => {
-      await sqlHelper.clearDB();
-    });
+    after(sqlHelper.clearDB);
     it('should not call setAndGetCacheForDirectory when gallery is fully indexed with valid caches', async () => {
 
       // make sure gallery is fully indexed and caches are valid
       await ObjectManagers.getInstance().GalleryManager.listDirectory(DBTestHelper.defaultSession, './');
-      const fn =  ObjectManagers.getInstance().ProjectedCacheManager.setAndGetCacheForDirectory;
-      ObjectManagers.getInstance().ProjectedCacheManager.setAndGetCacheForDirectory = async (...args) => {
-        await fn(...args);
+      const pcm = ObjectManagers.getInstance().ProjectedCacheManager;
+      const fn = pcm.getCacheForDirectory;
+      pcm.getCacheForDirectory = () => {
         throw new Error('Should not be called');
+      };
+      try {
+        await ObjectManagers.getInstance().GalleryManager.listDirectory(DBTestHelper.defaultSession, './');
+      } finally {
+        pcm.getCacheForDirectory = fn;
       }
-      await ObjectManagers.getInstance().GalleryManager.listDirectory(DBTestHelper.defaultSession, './');
-      ObjectManagers.getInstance().ProjectedCacheManager.setAndGetCacheForDirectory = fn;
+    });
+
+    it('should tell how many covers it calculated and how long that took', async () => {
+      const gm = ObjectManagers.getInstance().GalleryManager;
+      const list = async (): Promise<ListingStats> => {
+        const stats: ListingStats = {};
+        await gm.listDirectory(DBTestHelper.defaultSession, './', undefined, undefined, {stats, allowIndexing: false});
+        return stats;
+      };
+      await (await SQLConnection.getConnection()).getRepository(ProjectedDirectoryCacheEntity).createQueryBuilder().delete().execute();
+      const stats = await list();
+      // the directory and its subdirectories
+      expect(stats.covers).to.equal(1 + sqlHelper.testGalleyEntities.dir.directories.length);
+      expect(stats.coversMs).to.be.greaterThan(0);
+      expect(stats.indexingMs).to.equal(undefined);
+
+      expect(await list()).to.deep.equal({});
+    });
+  });
+
+  describe('Directory allow/block list', async () => {
+    let conn: DataSource;
+    let gm: GalleryManagerTest;
+
+    const dq = (value: string, matchType = TextSearchQueryMatchTypes.exact_match, negate = false): DirectorySearch =>
+      ({type: SearchQueryTypes.directory, value, matchType, negate});
+    const glob = (value: string): DirectorySearch => dq(value, TextSearchQueryMatchTypes.globMatch);
+    const fileName = (value: string): TextSearch =>
+      ({type: SearchQueryTypes.file_name, value, matchType: TextSearchQueryMatchTypes.like});
+
+    const buildSession = (u: Partial<SessionUser>): Promise<SessionContext> =>
+      ObjectManagers.getInstance().SessionManager.buildContext({
+        id: 1,
+        name: 'user',
+        role: UserRoles.User,
+        overrideAllowBlockList: true,
+        ...u
+      } as SessionUser);
+
+    const list = async (session: SessionContext, relDir: string) => {
+      const p = GalleryManager.parseRelativeDirPath(relDir);
+      const d = await gm.getDirIdAndTime(conn, p.name, p.parent);
+      const res = await gm.getParentDirFromId(conn, session, d!.id);
+      return {
+        dirs: (res.directories || []).map(x => x.name).sort(),
+        media: (res.media || []).map(x => x.name.split('_')[0]).sort()
+      };
+    };
+
+    before(async () => {
+      await sqlHelper.initDB();
+      await sqlHelper.setUpNestedTestGallery();
+      conn = await SQLConnection.getConnection();
+      gm = new GalleryManagerTest();
+    });
+
+    after(sqlHelper.clearDB);
+
+    it('fixture is set up', async () => {
+      const s = await buildSession({});
+      expect(await list(s, '.')).to.deep.equal({dirs: ['other', 'private', 'public'], media: ['rootPhoto']});
+      expect(await list(s, 'private')).to.deep.equal({dirs: ['deep'], media: ['privatePhoto']});
+      expect(await list(s, 'public')).to.deep.equal({dirs: ['sub'], media: ['publicPhoto']});
+    });
+
+    describe('block list', () => {
+      it('exact block hides only that directory and its media', async () => {
+        const s = await buildSession({blockDirectoryList: [dq('private')]});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['other', 'public'], media: ['rootPhoto']});
+        expect(await list(s, 'private')).to.deep.equal({dirs: ['deep'], media: []});
+        // not recursive
+        expect(await list(s, 'private/deep')).to.deep.equal({dirs: [], media: ['deepPhoto']});
+        expect(await gm.authoriseMedia(s, path.join('private', 'x.jpg'))).to.be.false;
+      });
+
+      it('trailing /* blocks the directory and the whole subtree', async () => {
+        const s = await buildSession({blockDirectoryList: [glob('private/*')]});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['other', 'public'], media: ['rootPhoto']});
+        expect(await list(s, 'private')).to.deep.equal({dirs: [], media: []});
+        expect(await list(s, 'private/deep')).to.deep.equal({dirs: [], media: []});
+      });
+
+      it('/?* blocks only below the directory', async () => {
+        const s = await buildSession({blockDirectoryList: [glob('private/?*')]});
+        expect(await list(s, 'private')).to.deep.equal({dirs: [], media: ['privatePhoto']});
+      });
+
+      it('matches any entry of the list', async () => {
+        const s = await buildSession({blockDirectoryList: [dq('private'), dq('other')]});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['public'], media: ['rootPhoto']});
+      });
+
+      it('supports negated entries', async () => {
+        // block everything that is not public or below
+        const s = await buildSession({blockDirectoryList: [dq('public/*', TextSearchQueryMatchTypes.globMatch, true)]});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['public'], media: []});
+        expect(await list(s, 'public')).to.deep.equal({dirs: ['sub'], media: ['publicPhoto']});
+      });
+
+      it('uses like match by default, as any text search', async () => {
+        const s = await buildSession({blockDirectoryList: [{type: SearchQueryTypes.directory, value: 'privat'}]});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['other', 'public'], media: ['rootPhoto']});
+      });
+    });
+
+    describe('allow list', () => {
+      it('shows only the matching directories and their media', async () => {
+        const s = await buildSession({allowDirectoryList: [glob('public/*')]});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['public'], media: []});
+        expect(await list(s, 'public')).to.deep.equal({dirs: ['sub'], media: ['publicPhoto']});
+        expect(await list(s, 'public/sub')).to.deep.equal({dirs: [], media: ['subPhoto']});
+      });
+
+      it('parents only show the way to the allowed directories', async () => {
+        const s = await buildSession({allowDirectoryList: [dq('public/sub')]});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['public'], media: []});
+        expect(await list(s, 'public')).to.deep.equal({dirs: ['sub'], media: []});
+        expect(await list(s, 'public/sub')).to.deep.equal({dirs: [], media: ['subPhoto']});
+      });
+
+      it('parents of like searches are found in the DB', async () => {
+        const s = await buildSession({allowDirectoryList: [dq('sub', TextSearchQueryMatchTypes.like)]});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['public'], media: []});
+        expect(await list(s, 'public')).to.deep.equal({dirs: ['sub'], media: []});
+      });
+
+      it('block list wins over the allow list', async () => {
+        const s = await buildSession({
+          allowDirectoryList: [glob('public/*')],
+          blockDirectoryList: [dq('public/sub')]
+        });
+        expect(await list(s, 'public')).to.deep.equal({dirs: [], media: ['publicPhoto']});
+        expect(await list(s, 'public/sub')).to.deep.equal({dirs: [], media: []});
+      });
+
+      it('uses the global config if the user does not override it', async () => {
+        Config.Users.allowDirectoryList = [new DirectorySearchConfig('public/*', TextSearchQueryMatchTypes.globMatch)];
+        try {
+          const s = await buildSession({overrideAllowBlockList: false});
+          expect(await list(s, '.')).to.deep.equal({dirs: ['public'], media: []});
+          expect(await list(s, 'public')).to.deep.equal({dirs: ['sub'], media: ['publicPhoto']});
+        } finally {
+          Config.Users.allowDirectoryList = [];
+        }
+      });
+    });
+
+    describe('sharing', () => {
+      const creator = (u: Partial<UserEntity> = {}): UserEntity => ({
+        id: 1,
+        name: 'creator',
+        role: UserRoles.Admin,
+        overrideAllowBlockList: true,
+        ...u
+      } as UserEntity);
+
+      const sharingSession = (sh: Partial<SharingEntity>) =>
+        ObjectManagers.getInstance().SessionManager.buildContext(
+          ObjectManagers.getInstance().SessionManager.createSharingUser({
+            sharingKey: 'key',
+            creator: creator(),
+            ...sh
+          } as SharingEntity));
+
+      it('directory sharing lists only the shared directories and their media', async () => {
+        const s = await sharingSession({directoryQuery: glob('public/*')});
+        expect(await list(s, 'public')).to.deep.equal({dirs: ['sub'], media: ['publicPhoto']});
+        // root can't be opened, but listing it would not show anything outside the sharing either
+        expect(await list(s, '.')).to.deep.equal({dirs: ['public'], media: []});
+      });
+
+      it('exact directory sharing does not list subdirectories', async () => {
+        const s = await sharingSession({directoryQuery: dq('public')});
+        expect(await list(s, 'public')).to.deep.equal({dirs: [], media: ['publicPhoto']});
+      });
+
+      it('search sharing lists only directories with visible photos and their parents', async () => {
+        const s = await sharingSession({searchQuery: fileName('subPhoto')});
+        expect(await list(s, '.')).to.deep.equal({dirs: ['public'], media: []});
+        expect(await list(s, 'public')).to.deep.equal({dirs: ['sub'], media: []});
+        expect(await list(s, 'public/sub')).to.deep.equal({dirs: [], media: ['subPhoto']});
+      });
+
+      it('inherits the directory restrictions of the creator', async () => {
+        const s = await sharingSession({
+          directoryQuery: glob('*'),
+          creator: creator({blockDirectoryList: [glob('private/*')]})
+        });
+        expect(await list(s, '.')).to.deep.equal({dirs: ['other', 'public'], media: ['rootPhoto']});
+        expect(await list(s, 'private/deep')).to.deep.equal({dirs: [], media: []});
+      });
+    });
+
+    it('does not list metafiles if not requested', async () => {
+      const s = await buildSession({});
+      const p = GalleryManager.parseRelativeDirPath('public');
+      const d = await gm.getDirIdAndTime(conn, p.name, p.parent);
+      const origGpx = Config.MetaFile.gpx;
+      Config.MetaFile.gpx = true;
+      try {
+        expect((await gm.getParentDirFromId(conn, s, d!.id)).metaFile.map(m => m.name.split('_')[0])).to.deep.equal(['publicTrack']);
+        expect((await gm.getParentDirFromId(conn, s, d!.id, false)).metaFile).to.deep.equal([]);
+      } finally {
+        Config.MetaFile.gpx = origGpx;
+      }
+    });
+  });
+
+  describe('getPossibleDuplicates (#1315)', async () => {
+    const photo = (dir: DirectoryBaseDTO, name: string, fileSize: number): void => {
+      const p = TestHelper.getRandomizedPhotoEntry(dir, name);
+      p.name = name;
+      p.metadata.fileSize = fileSize;
+    };
+
+    beforeEach(async () => {
+      await sqlHelper.initDB();
+    });
+
+    after(sqlHelper.clearDB);
+
+    it('lists media with the same name and size in different folders', async () => {
+      const root = TestHelper.getDirectoryEntry(null, '.');
+      // accents in the folder and file names on purpose
+      const a = TestHelper.getDirectoryEntry(root, 'Holiday');
+      const b = TestHelper.getDirectoryEntry(root, 'Árvíztűrő tükörfúrógép');
+      photo(a, 'Árvíztűrő.jpg', 1234);
+      photo(b, 'Árvíztűrő.jpg', 1234);
+      photo(root, 'Árvíztűrő.jpg', 999); // same name, other size
+      photo(a, 'unique.jpg', 1234); // same size, other name
+      await DBTestHelper.persistTestDir(root);
+
+      const duplicates = await new GalleryManager().getPossibleDuplicates();
+      expect(duplicates.length).to.equal(1);
+      expect(duplicates[0].media.map(m => m.directory.name)).to.deep.equalInAnyOrder(['Holiday', 'Árvíztűrő tükörfúrógép']);
+      expect(duplicates[0].media.map(m => m.name)).to.deep.equal(['Árvíztűrő.jpg', 'Árvíztűrő.jpg']);
+    });
+
+    it('returns an empty list without duplicates', async () => {
+      const root = TestHelper.getDirectoryEntry(null, '.');
+      const a = TestHelper.getDirectoryEntry(root, 'Holiday');
+      photo(root, 'beach.jpg', 1000);
+      photo(a, 'lake.jpg', 2000);
+      await DBTestHelper.persistTestDir(root);
+
+      expect(await new GalleryManager().getPossibleDuplicates()).to.deep.equal([]);
+    });
+  });
+
+  describe('getMediaList', () => {
+    let dirA: DirectoryBaseDTO;
+    let dirB: DirectoryBaseDTO;
+    const pathOf = (dir: DirectoryBaseDTO, name: string): string => path.join(dir.name, name);
+
+    before(async () => {
+      // the tests above leave stubbed managers behind
+      await sqlHelper.initDB();
+      // 1000 media in two folders (more than one query chunk), and the same file name in both
+      dirA = TestHelper.getRandomizedDirectoryEntry(null, 'Árvíztűrő');
+      dirB = TestHelper.getRandomizedDirectoryEntry(null, 'Tükörfúrógép');
+      for (let i = 0; i < 599; i++) {
+        TestHelper.getRandomizedPhotoEntry(dirA, 'Photo', 0);
+      }
+      for (let i = 0; i < 399; i++) {
+        TestHelper.getRandomizedPhotoEntry(dirB, 'Holiday', 0);
+      }
+      for (const dir of [dirA, dirB]) {
+        TestHelper.getRandomizedPhotoEntry(dir, null, 0).name = 'same name.jpg';
+        DirectoryDTOUtils.removeReferences(dir);
+        await new IndexingManager().saveToDB(Utils.clone(dir) as ParentDirectoryDTO);
+      }
+    });
+
+    it('should return 1000 media of several folders in the order of the paths', async () => {
+      const paths = [...dirB.media!.map(m => pathOf(dirB, m.name)), ...dirA.media!.map(m => pathOf(dirA, m.name))];
+      const list = await galleryManager.getMediaList(DBTestHelper.defaultSession, paths);
+      expect(list).to.have.lengthOf(1000);
+      expect(list.map(m => m && pathOf(m.directory, m.name))).to.deep.equal(paths);
+    });
+
+    it('should not mix up the same file name in other folders', async () => {
+      const list = await galleryManager.getMediaList(DBTestHelper.defaultSession, [pathOf(dirB, 'same name.jpg'), pathOf(dirA, 'same name.jpg')]);
+      expect(list.map(m => m!.directory.name)).to.deep.equal([dirB.name, dirA.name]);
+    });
+
+    it('should return null for a missing media and for a media hidden by the projection', async () => {
+      const session = await ObjectManagers.getInstance().SessionManager.buildContext({
+        overrideAllowBlockList: true,
+        blockDirectoryList: [{type: SearchQueryTypes.directory, value: dirB.name, matchType: TextSearchQueryMatchTypes.exact_match} as DirectorySearch]
+      } as SessionUser);
+      const visible = pathOf(dirA, dirA.media![0].name);
+      const hidden = pathOf(dirB, dirB.media![0].name);
+      const list = await galleryManager.getMediaList(session, [visible, hidden, pathOf(dirA, 'missing.jpg'), pathOf(dirB, 'same name.jpg')]);
+      expect(list.map(m => m && m.name)).to.deep.equal([dirA.media![0].name, null, null, null]);
     });
   });
 });

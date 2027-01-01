@@ -1,5 +1,5 @@
 import {NextFunction, Request, Response} from 'express';
-import * as sharp from 'sharp';
+import sharp from 'sharp';
 import {Config} from '../../../common/config/private/Config';
 import {PhotoProcessing} from '../../model/fileaccess/fileprocessing/PhotoProcessing';
 
@@ -215,7 +215,7 @@ export class MemoryPreviewMWs {
       : await img.webp({
         effort: 2,
         quality: Config.Media.Photo.quality,
-        smartSubsample: Config.Media.Photo.smartSubsample,
+        smartSubsample: true,
       }).toBuffer();
 
     return {
@@ -225,8 +225,9 @@ export class MemoryPreviewMWs {
   }
 
   private static put(k: string, v: Preview): void {
-    if (MemoryPreviewMWs.cache.has(k)) {
-      MemoryPreviewMWs.bytes -= MemoryPreviewMWs.cache.get(k).buf.length;
+    const prev = MemoryPreviewMWs.cache.get(k);
+    if (prev) {
+      MemoryPreviewMWs.bytes -= prev.buf.length;
       MemoryPreviewMWs.cache.delete(k);
     }
     MemoryPreviewMWs.cache.set(k, v);
@@ -240,7 +241,10 @@ export class MemoryPreviewMWs {
       if (oldest.done) {
         break;
       }
-      MemoryPreviewMWs.bytes -= MemoryPreviewMWs.cache.get(oldest.value).buf.length;
+      const old = MemoryPreviewMWs.cache.get(oldest.value);
+      if (old) {
+        MemoryPreviewMWs.bytes -= old.buf.length;
+      }
       MemoryPreviewMWs.cache.delete(oldest.value);
     }
   }

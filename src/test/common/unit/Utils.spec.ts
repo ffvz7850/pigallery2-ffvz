@@ -76,4 +76,30 @@ describe('Utils', () => {
       expect(Utils.sortableFilename("hello_world")).to.be.equal("hello_world")
     })
   })
+
+  describe('isPlainPathSegment', () => {
+    it('should accept a single file or folder name, also with accents and dots', () => {
+      for (const name of ['photo.jpg', 'Árvíztűrő tükörfúrógép', '.env', 'a..b', 'C:']) {
+        expect(Utils.isPlainPathSegment(name), name).to.be.true;
+      }
+    });
+
+    it('should reject empty, . and .., separators, NUL and non-strings', () => {
+      for (const name of ['', '.', '..', 'a/b', '../a', 'a\\b', '\\', 'a\0b', undefined, null, 42]) {
+        expect(Utils.isPlainPathSegment(name), String(name)).to.be.false;
+      }
+    });
+  });
+
+  it('should compare versions', () => {
+    expect(Utils.compareVersions('3.9.0', '3.9.0')).to.be.equal(0);
+    expect(Utils.compareVersions('3.9.4-edge', '3.9.4-edge')).to.be.equal(0);
+    expect(Utils.compareVersions('3.10.0', '3.9.0')).to.be.greaterThan(0);
+    expect(Utils.compareVersions('3.9.4-edge', '3.9.3-edge')).to.be.greaterThan(0);
+    expect(Utils.compareVersions('3.9.0-edge', '3.8.0')).to.be.greaterThan(0);
+    expect(Utils.compareVersions('3.9.0-edge', '3.9.0')).to.be.lessThan(0);
+    expect(Utils.compareVersions('3.9.0-rc.1', '3.9.0-edge')).to.be.greaterThan(0);
+    expect(Utils.compareVersions('3.9.0-rc.10', '3.9.0-rc.2')).to.be.greaterThan(0);
+    expect(Utils.compareVersions('3.9.0', '3.9.0-rc.1')).to.be.greaterThan(0);
+  });
 });

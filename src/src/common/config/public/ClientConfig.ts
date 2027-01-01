@@ -1,73 +1,27 @@
 /* eslint-disable @typescript-eslint/no-inferrable-types */
-import 'reflect-metadata';
-import {FaceSortByTypes, GroupByTypes, GroupingMethod, SortByTypes, SortingMethod} from '../../entities/SortingMethods';
+import {ConfigPriority, LightBoxTitleTexts, MapProviders, NavigationLinkTypes, ScrollLabelModes, ScrollUpModes, ThemeModes} from '../Enums';
+import {DirectoryGroupByTypes, DirectorySortByTypes, FaceSortByTypes, GroupByTypes, GroupingMethod, SortByTypes, SortingMethod} from '../../entities/SortingMethods';
 import {UserRoles} from '../../entities/UserDTO';
 import {ConfigProperty, SubConfigClass} from 'typeconfig/common';
 import {SearchQueryDTO} from '../../entities/SearchQueryDTO';
 import {DefaultsJobs} from '../../entities/job/JobDTO';
 import {GridSizes} from '../../entities/GridSizes';
+import {Utils} from '../../Utils';
 
 declare let $localize: (s: TemplateStringsArray) => string;
 if (typeof $localize === 'undefined') {
   // eslint-disable-next-line @typescript-eslint/ban-ts-comment
   // @ts-ignore
-  global.$localize = (s) => s[0];
+  global.$localize = (s: TemplateStringsArray) => s[0];
 }
 
 
-export enum MapProviders {
-  OpenStreetMap = 1,
-  Mapbox = 2,
-  Custom = 3,
-}
-
-export enum ConfigPriority {
-  basic = 1, advanced, underTheHood
-}
-
-
-export enum ThemeModes {
-  light = 1, dark, auto
-}
-
-export enum ScrollUpModes {
-  never = 1, mobileOnly, always
-}
-
-/**
- * Used for lightbox titles
- */
-export enum LightBoxTitleTexts {
-  NONE = 1,
-  file,
-  resolution,
-  size,
-
-  caption,
-  title,
-
-  keywords,
-  persons,
-  location,
-  date,
-
-  camera,
-  lens,
-  iso,
-  fstop,
-  focal_length,
-  directory,
-  titleOrCaption,
-  titleOrDirectory,
-  titleOrCaptionOrDirectory
-
-}
-
-export type TAGS = {
+export interface TAGS {
   client?: true,
   priority?: ConfigPriority,
   name?: string,
-  relevant?: (c: any) => boolean,
+  // method syntax, so a callback can type c as the config class it is declared in
+  relevant?(c: unknown): boolean,
   dockerSensitive?: boolean,
   hint?: string, // UI hint
   githubIssue?: number,
@@ -79,18 +33,19 @@ export type TAGS = {
   uiOptions?: (string | number)[], //Hint for the UI about the recommended options
   uiAllowSpaces?: boolean
   uiOptional?: boolean; //makes the tag not "required"
-  uiDisabled?: (subConfig: any, config: ClientConfig) => boolean
+  uiDisabled?(subConfig: unknown, config: ClientConfig): boolean
+  uiWarning?(value: unknown): string | undefined // a warning about the current value, shown under the setting
   uiJob?: {
     job: string,
-    hideProgress: boolean,
+    hideProgress?: boolean,
     relevant?: (c: ClientConfig) => boolean,
-    description: string
+    description?: string
   }[],
   uiResetNeeded?: {
     server?: boolean,
     db?: boolean
   }
-};
+}
 
 @SubConfigClass<TAGS>({tags: {client: true}, softReadonly: true})
 export class AutoCompleteItemsPerCategoryConfig {
@@ -170,11 +125,23 @@ export class AutoCompleteItemsPerCategoryConfig {
     description: $localize`Maximum number autocomplete items shown per keyword category.`
   })
   keyword: number = 5;
+
+  @ConfigProperty({
+    type: 'unsignedInt',
+    tags:
+      {
+        name: $localize`Max title items`,
+        priority: ConfigPriority.underTheHood
+      },
+    description: $localize`Maximum number autocomplete items shown per title category.`
+  })
+  title: number = 3;
 }
 
 @SubConfigClass<TAGS>({tags: {client: true}, softReadonly: true})
 export class AutoCompleteConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         name: $localize`Enable Autocomplete`,
@@ -185,6 +152,7 @@ export class AutoCompleteConfig {
   enabled: boolean = true;
 
   @ConfigProperty({
+    type: AutoCompleteItemsPerCategoryConfig,
     tags:
       {
         name: $localize`Max items per category`,
@@ -210,6 +178,7 @@ export class AutoCompleteConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientSearchConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         name: $localize`Enable`,
@@ -230,6 +199,7 @@ export class ClientSearchConfig {
   })
   searchCacheTimeout: number = 1000 * 60 * 60;
   @ConfigProperty({
+    type: AutoCompleteConfig,
     tags:
       {
         name: $localize`Autocomplete`,
@@ -246,7 +216,7 @@ export class ClientSearchConfig {
       },
     description: $localize`Maximum number of photos and videos that are listed in one search result.`
   })
-  maxMediaResult: number = 10000;
+  maxMediaResult: number = 25000;
   @ConfigProperty({
     type: 'unsignedInt', tags:
       {
@@ -257,6 +227,7 @@ export class ClientSearchConfig {
   })
   maxDirectoryResult: number = 200;
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         name: $localize`List directories`,
@@ -266,6 +237,7 @@ export class ClientSearchConfig {
   })
   listDirectories: boolean = false;
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         name: $localize`List metafiles`,
@@ -276,9 +248,14 @@ export class ClientSearchConfig {
   listMetafiles: boolean = true;
 }
 
+// albums are shared by all users, so only logged-in users can list or edit them
+// (typeconfig already rejects values that are not a role)
+const isAlbumRole = (v: UserRoles): boolean => v >= UserRoles.User;
+
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientAlbumConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         name: $localize`Enable`,
@@ -291,16 +268,44 @@ export class ClientAlbumConfig {
   @ConfigProperty({
     type: UserRoles, tags: {
       name: $localize`Albums listing right`,
-      priority: ConfigPriority.underTheHood
+      priority: ConfigPriority.underTheHood,
+      uiOptions: [UserRoles.User, UserRoles.Admin, UserRoles.Developer],
+      // the album routes read it when they are registered
+      uiResetNeeded: {server: true}
+    },
+    constraint: {
+      assert: isAlbumRole,
+      assertReason: 'Album.readAccessMinRole should be at least User.',
+      fallBackValue: UserRoles.User
     },
     description: $localize`Required minimum right to show the albums tab.`
   })
   readAccessMinRole: UserRoles = UserRoles.User;
+
+  @ConfigProperty({
+    type: UserRoles,
+    tags: {
+      name: $localize`Album editing right`,
+      priority: ConfigPriority.underTheHood,
+      githubIssue: 557,
+      uiOptions: [UserRoles.User, UserRoles.Admin, UserRoles.Developer],
+      // the album routes read it when they are registered
+      uiResetNeeded: {server: true}
+    },
+    constraint: {
+      assert: isAlbumRole,
+      assertReason: 'Album.writeAccessMinRole should be at least User.',
+      fallBackValue: UserRoles.Admin
+    },
+    description: $localize`Required minimum right to create and delete albums. Albums are visible to every user who can list them.`
+  })
+  writeAccessMinRole: UserRoles = UserRoles.Admin;
 }
 
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientSharingConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         name: $localize`Enable`,
@@ -310,6 +315,7 @@ export class ClientSharingConfig {
   })
   enabled: boolean = true;
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         name: $localize`Require password`,
@@ -334,6 +340,7 @@ export class ClientSharingConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientRandomPhotoConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         name: $localize`Enable`,
@@ -347,6 +354,7 @@ export class ClientRandomPhotoConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class MapLayers {
   @ConfigProperty({
+    type: 'string',
     tags:
       {
         priority: ConfigPriority.advanced
@@ -355,6 +363,7 @@ export class MapLayers {
   })
   name: string = 'street';
   @ConfigProperty({
+    type: 'string',
     tags:
       {
         priority: ConfigPriority.advanced,
@@ -364,6 +373,7 @@ export class MapLayers {
   })
   url: string = '';
   @ConfigProperty({
+    type: 'boolean',
     tags:
       {
         priority: ConfigPriority.advanced,
@@ -378,6 +388,7 @@ export class MapLayers {
 export class SVGIconConfig {
 
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`SVG icon viewBox`,
       priority: ConfigPriority.advanced
@@ -386,6 +397,7 @@ export class SVGIconConfig {
   })
   viewBox: string = '0 0 512 512';
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`SVG Items`,
       priority: ConfigPriority.advanced
@@ -405,6 +417,7 @@ export class PathThemeConfig {
 
 
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`Color`,
       priority: ConfigPriority.advanced
@@ -413,6 +426,7 @@ export class PathThemeConfig {
   })
   color: string = '';
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`Dash pattern`,
       priority: ConfigPriority.advanced,
@@ -427,7 +441,7 @@ export class PathThemeConfig {
       name: $localize`Svg Icon`,
       uiType: 'SVGIconConfig',
       priority: ConfigPriority.advanced
-    } as TAGS,
+    },
     description: $localize`Set the icon of the map marker pin.`,
   })
   svgIcon: SVGIconConfig = new SVGIconConfig('', '');
@@ -444,6 +458,7 @@ export class MapPathGroupThemeConfig {
 
 
   @ConfigProperty({
+    type: 'array',
     arrayType: 'string',
     tags: {
       name: $localize`Matchers`,
@@ -473,6 +488,7 @@ export class MapPathGroupConfig {
 
 
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`Name`,
       priority: ConfigPriority.advanced
@@ -481,6 +497,7 @@ export class MapPathGroupConfig {
   })
   name: string = '';
   @ConfigProperty({
+    type: 'array',
     arrayType: MapPathGroupThemeConfig,
     tags: {
       name: $localize`Path themes`,
@@ -499,8 +516,9 @@ export class MapPathGroupConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientMapConfig {
   @ConfigProperty<boolean, ClientConfig, TAGS>({
+    type: 'boolean',
     onNewValue: (value, config) => {
-      if (value === false) {
+      if (value === false && config) {
         config.MetaFile.gpx = false;
       }
     },
@@ -511,6 +529,7 @@ export class ClientMapConfig {
   })
   enabled: boolean = true;
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Image Markers`,
       priority: ConfigPriority.underTheHood
@@ -527,20 +546,22 @@ export class ClientMapConfig {
   })
   mapProvider: MapProviders = MapProviders.OpenStreetMap;
   @ConfigProperty({
+    type: 'string',
     tags:
       {
         name: $localize`Mapbox access token`,
-        relevant: (c: any) => c.mapProvider === MapProviders.Mapbox,
+        relevant: (c: ClientMapConfig) => c.mapProvider === MapProviders.Mapbox,
         priority: ConfigPriority.advanced
       },
     description: $localize`MapBox needs an access token to work, create one at https://www.mapbox.com.`,
   })
   mapboxAccessToken: string = '';
   @ConfigProperty({
+    type: 'array',
     arrayType: MapLayers,
     description: $localize`The map module will use these urls to fetch the map tiles.`,
     tags: {
-      relevant: (c: any) => c.mapProvider === MapProviders.Custom,
+      relevant: (c: ClientMapConfig) => c.mapProvider === MapProviders.Custom,
       name: $localize`Custom Layers`,
       priority: ConfigPriority.advanced
     }
@@ -553,19 +574,20 @@ export class ClientMapConfig {
     tags: {
       name: $localize`Max Preview Markers`,
       priority: ConfigPriority.underTheHood
-    } as TAGS,
+    },
     description: $localize`Maximum number of markers to be shown on the map preview on the gallery page.`,
   })
   maxPreviewMarkers: number = 50;
 
 
   @ConfigProperty({
+    type: 'array',
     arrayType: MapPathGroupConfig,
     tags: {
       name: $localize`Path theme groups`,
       githubIssue: 647,
       priority: ConfigPriority.underTheHood
-    } as TAGS,
+    },
     description: $localize`Markers are grouped and themed by these settings`,
   })
   MapPathGroupConfig: MapPathGroupConfig[] = [
@@ -632,14 +654,10 @@ export class ClientMapConfig {
     tags: {
       name: $localize`Bend long path trigger`,
       priority: ConfigPriority.underTheHood
-    } as TAGS,
-    description: $localize`Map will bend the path if two points are this far apart on latitude axes. This intended to bend flight if only the end and the start points are given.`,
+    },
+    description: $localize`Map will bend the path if two points are this far apart (in degrees). This is intended to bend flights if only the start and the end points are given.`,
   })
   bendLongPathsTrigger: number = 0.5;
-}
-
-export enum NavigationLinkTypes {
-  gallery = 1, faces, albums, search, url
 }
 
 @SubConfigClass({tags: {client: true}, softReadonly: true})
@@ -649,7 +667,7 @@ export class NavigationLinkConfig {
     tags: {
       name: $localize`Type`,
       priority: ConfigPriority.advanced
-    } as TAGS
+    }
   })
   type: NavigationLinkTypes = NavigationLinkTypes.gallery;
   @ConfigProperty({
@@ -679,15 +697,38 @@ export class NavigationLinkConfig {
     }
   })
   url?: string;
-
+  // an extensionPage link: the page may be missing (e.g. the extension is off), the link stays valid
+  @ConfigProperty({
+    type: 'string',
+    tags: {
+      name: $localize`Extension`,
+      priority: ConfigPriority.advanced,
+      githubIssue: 1318,
+      relevant: (c: NavigationLinkConfig) => c.type === NavigationLinkTypes.extensionPage
+    }
+  })
+  extensionId?: string;
+  @ConfigProperty({
+    type: 'string',
+    tags: {
+      name: $localize`Page`,
+      priority: ConfigPriority.advanced,
+      githubIssue: 1318,
+      relevant: (c: NavigationLinkConfig) => c.type === NavigationLinkTypes.extensionPage
+    }
+  })
+  extensionPageId?: string;
 
   constructor(type: NavigationLinkTypes = NavigationLinkTypes.gallery,
-              name?: string, SearchQuery?: SearchQueryDTO, url?: string) {
+              name?: string, SearchQuery?: SearchQueryDTO, url?: string,
+              extensionId?: string, extensionPageId?: string) {
 
     this.type = type;
     this.name = name;
     this.SearchQuery = SearchQuery;
     this.url = url;
+    this.extensionId = extensionId;
+    this.extensionPageId = extensionPageId;
   }
 }
 
@@ -700,15 +741,16 @@ export class ClientSortingConfig implements SortingMethod {
       name: $localize`Method`,
     },
   })
-  method: number = SortByTypes.Date;
+  method: SortingMethod['method'] = SortByTypes.Date;
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Ascending`,
     },
   })
   ascending: boolean = true;
 
-  constructor(method: number = SortByTypes.Date, ascending: boolean = true) {
+  constructor(method: SortingMethod['method'] = SortByTypes.Date, ascending: boolean = true) {
     this.method = method;
     this.ascending = ascending;
   }
@@ -725,6 +767,7 @@ export class ClientFaceSortingConfig implements SortingMethod {
   })
   method: number = FaceSortByTypes.PersonCount;
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Ascending`,
     },
@@ -748,6 +791,57 @@ export class ClientGroupingConfig implements GroupingMethod {
   })
   method: number = GroupByTypes.Date;
   @ConfigProperty({
+    type: 'boolean',
+    tags: {
+      name: $localize`Ascending`,
+    },
+  })
+  ascending: boolean = true;
+
+  constructor(method: number = GroupByTypes.Date, ascending: boolean = true) {
+    this.method = method;
+    this.ascending = ascending;
+  }
+}
+
+
+// the sorting of a directory: all its media are in the same directory, so no sorting by directory
+@SubConfigClass<TAGS>({tags: {client: true}, softReadonly: true})
+export class ClientDirectorySortingConfig implements SortingMethod {
+  @ConfigProperty({
+    type: DirectorySortByTypes,
+    tags: {
+      name: $localize`Method`,
+    },
+  })
+  method: SortingMethod['method'] = SortByTypes.Date;
+  @ConfigProperty({
+    type: 'boolean',
+    tags: {
+      name: $localize`Ascending`,
+    },
+  })
+  ascending: boolean = true;
+
+  constructor(method: SortingMethod['method'] = SortByTypes.Date, ascending: boolean = true) {
+    this.method = method;
+    this.ascending = ascending;
+  }
+}
+
+
+// the grouping of a directory: all its media are in the same directory, so no grouping by directory
+@SubConfigClass<TAGS>({tags: {client: true}, softReadonly: true})
+export class ClientDirectoryGroupingConfig implements GroupingMethod {
+  @ConfigProperty({
+    type: DirectoryGroupByTypes,
+    tags: {
+      name: $localize`Method`,
+    },
+  })
+  method: number = GroupByTypes.Date;
+  @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Ascending`,
     },
@@ -765,14 +859,14 @@ export class ClientGroupingConfig implements GroupingMethod {
 export class NavBarSortingAndGroupingConfig {
 
   @ConfigProperty({
-    type: ClientSortingConfig,
+    type: ClientDirectorySortingConfig,
     tags: {
       name: $localize`Default sorting`,
       priority: ConfigPriority.advanced,
     },
     description: $localize`Default sorting method for photo and video in a directory results.`
   })
-  defaultPhotoSortingMethod: ClientSortingConfig = new ClientSortingConfig(SortByTypes.Date, true);
+  defaultPhotoSortingMethod: ClientDirectorySortingConfig = new ClientDirectorySortingConfig(SortByTypes.Date, true);
 
   @ConfigProperty({
     type: ClientSortingConfig,
@@ -785,15 +879,15 @@ export class NavBarSortingAndGroupingConfig {
   defaultSearchSortingMethod: ClientSortingConfig = new ClientSortingConfig(SortByTypes.Date, false);
 
   @ConfigProperty({
-    type: ClientGroupingConfig,
+    type: ClientDirectoryGroupingConfig,
     tags: {
       name: $localize`Default grouping`,
       githubIssue: 706,
       priority: ConfigPriority.advanced,
-    } as TAGS,
+    },
     description: $localize`Default grouping method for photo and video in a directory results.`
   })
-  defaultPhotoGroupingMethod: ClientGroupingConfig = new ClientGroupingConfig(GroupByTypes.Date, true);
+  defaultPhotoGroupingMethod: ClientDirectoryGroupingConfig = new ClientDirectoryGroupingConfig(GroupByTypes.Date, true);
 
   @ConfigProperty({
     type: ClientGroupingConfig,
@@ -811,6 +905,7 @@ export class NavBarSortingAndGroupingConfig {
 @SubConfigClass<TAGS>({tags: {client: true}, softReadonly: true})
 export class NavBarConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Download Zip`,
       priority: ConfigPriority.advanced,
@@ -821,6 +916,7 @@ export class NavBarConfig {
   enableDownloadZip: boolean = true;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Directory flattening`,
       priority: ConfigPriority.advanced,
@@ -844,6 +940,7 @@ export class NavBarConfig {
 
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Show item count`,
       priority: ConfigPriority.underTheHood
@@ -853,6 +950,7 @@ export class NavBarConfig {
   showItemCount: boolean = true;
 
   @ConfigProperty({
+    type: 'array',
     arrayType: NavigationLinkConfig,
     tags: {
       name: $localize`Links`,
@@ -895,6 +993,16 @@ export class NavBarConfig {
   })
   showScrollUpButton: ScrollUpModes = ScrollUpModes.mobileOnly;
 
+  @ConfigProperty({
+    tags: {
+      name: $localize`Show scroll label`,
+      priority: ConfigPriority.underTheHood
+    },
+    type: ScrollLabelModes,
+    description: $localize`Set when the label (e.g.: month and year) of the first visible photo should be shown next to the scrollbar while scrolling. Date: only if the photos are ordered by date. Always: for every order except random.`,
+  })
+  showScrollLabel: ScrollLabelModes = ScrollLabelModes.always;
+
 
   @ConfigProperty({
     type: NavBarSortingAndGroupingConfig,
@@ -912,6 +1020,7 @@ export class NavBarConfig {
 export class ClientLightboxTitleConfig {
 
   @ConfigProperty({
+    type: 'array',
     arrayType: LightBoxTitleTexts,
     tags: {
       name: $localize`Top left titles`,
@@ -921,6 +1030,7 @@ export class ClientLightboxTitleConfig {
   topLeftTitle: LightBoxTitleTexts[] = [LightBoxTitleTexts.title];
 
   @ConfigProperty({
+    type: 'array',
     arrayType: LightBoxTitleTexts,
     tags: {
       name: $localize`Top left subtitles`,
@@ -930,6 +1040,7 @@ export class ClientLightboxTitleConfig {
   topLeftSubtitle: LightBoxTitleTexts[] = [LightBoxTitleTexts.caption];
 
   @ConfigProperty({
+    type: 'array',
     arrayType: LightBoxTitleTexts,
     tags: {
       name: $localize`Bottom left titles`,
@@ -939,6 +1050,7 @@ export class ClientLightboxTitleConfig {
   bottomLeftTitle: LightBoxTitleTexts[] = [LightBoxTitleTexts.date, LightBoxTitleTexts.location];
 
   @ConfigProperty({
+    type: 'array',
     arrayType: LightBoxTitleTexts,
     tags: {
       name: $localize`Bottom left subtitles`,
@@ -951,6 +1063,7 @@ export class ClientLightboxTitleConfig {
 @SubConfigClass<TAGS>({tags: {client: true}, softReadonly: true})
 export class AutoUpdateConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Enable auto update`,
       priority: ConfigPriority.advanced,
@@ -961,6 +1074,7 @@ export class AutoUpdateConfig {
   enable: boolean = false;
 
   @ConfigProperty({
+    type: 'float',
     tags: {
       name: $localize`Interval`,
       priority: ConfigPriority.advanced,
@@ -976,6 +1090,7 @@ export class AutoUpdateConfig {
 export class ClientLightboxConfig {
 
   @ConfigProperty({
+    type: 'float',
     tags: {
       name: $localize`Default slideshow speed`,
       priority: ConfigPriority.underTheHood,
@@ -987,6 +1102,7 @@ export class ClientLightboxConfig {
   slideshowSpeed: number = 5;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Always show captions`,
       priority: ConfigPriority.underTheHood,
@@ -995,6 +1111,7 @@ export class ClientLightboxConfig {
   })
   captionAlwaysOn: boolean = false;
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Always show faces`,
       priority: ConfigPriority.underTheHood,
@@ -1003,6 +1120,7 @@ export class ClientLightboxConfig {
   })
   facesAlwaysOn: boolean = false;
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Loop Videos`,
       priority: ConfigPriority.underTheHood,
@@ -1012,15 +1130,17 @@ export class ClientLightboxConfig {
   loopVideos: boolean = false;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Loop Slideshow`,
       priority: ConfigPriority.underTheHood,
     },
-    description: $localize`If enabled, lightbox will start from the first photo when it reached the last one.`
+    description: $localize`If enabled, the lightbox starts over from the first photo after the last one, and going back from the first photo jumps to the last one.`
   })
-  loopSlideshow: boolean = false;
+  loopSlideshow: boolean = true;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Load full resolution image on zoom.`,
       priority: ConfigPriority.advanced
@@ -1030,6 +1150,7 @@ export class ClientLightboxConfig {
   loadFullImageOnZoom: boolean = true;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Load full image if previews are too small`,
       priority: ConfigPriority.advanced
@@ -1039,6 +1160,7 @@ export class ClientLightboxConfig {
   loadFullImageIfPreviewTooSmall: boolean = true;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Continuous vertical view 竖列原图浏览`,
       priority: ConfigPriority.basic,
@@ -1048,11 +1170,12 @@ export class ClientLightboxConfig {
   continuousFlowView: boolean = true;
 
   @ConfigProperty({
+    type: ClientLightboxTitleConfig,
     tags: {
       name: $localize`Titles`,
       priority: ConfigPriority.advanced,
       githubIssue: 801,
-    } as TAGS,
+    },
     description: $localize`Set these to customize the text (caption, location, etc.) in the lightbox that are always visible over the photo (not in the info panel).`
   })
   Titles: ClientLightboxTitleConfig = new ClientLightboxTitleConfig();
@@ -1062,19 +1185,21 @@ export class ClientLightboxConfig {
 export class ThemeConfig {
 
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`Name`,
-    } as TAGS,
+    },
     description: $localize`Name of the theme`
   })
-  name: string;
+  name: string | undefined;
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`Theme`,
-    } as TAGS,
+    },
     description: $localize`Adds these css settings as it is to the end of the body tag of the page.`
   })
-  theme: string;
+  theme: string | undefined;
 
   constructor(name?: string, theme?: string) {
     this.name = name;
@@ -1085,11 +1210,101 @@ export class ThemeConfig {
 @SubConfigClass<TAGS>({tags: {client: true}, softReadonly: true})
 export class ThemesConfig {
 
+  /**
+   * The themes that ship with the app. applyBuiltInThemes() puts them into availableThemes on every config load and
+   * settings save, so they can't be deleted or changed and get the fixes of new releases; the settings page shows them read-only.
+   */
+  static readonly BUILT_IN_THEMES: readonly { name: string, theme: string }[] = [
+    {
+      name: 'classic',
+      theme:
+        ':root nav.navbar {\n' +
+        '--bs-navbar-color: rgba(255, 255, 255, 0.55);\n' +
+        '--bs-navbar-hover-color: rgba(255, 255, 255, 0.75);\n' +
+        '--bs-navbar-disabled-color: rgba(255, 255, 255, 0.25);\n' +
+        '--bs-navbar-active-color: #fff;\n' +
+        '--bs-navbar-brand-color: #fff;\n' +
+        '--bs-navbar-brand-hover-color: #fff;\n' +
+        '--bs-bg-opacity: 1;\n' +
+        'background-color: rgba(var(--bs-dark-rgb), var(--bs-bg-opacity)) !important;\n' +
+        '}'
+    },
+    {
+      name: 'modern',
+      theme:
+        '/* light: a white page; darker borders and loading tiles than in Bootstrap */\n' +
+        'html:not([data-bs-theme=dark]) {\n' +
+        '  --bs-border-color: #d4d4d8;\n' +
+        '  --item-background: #e4e4e7;\n' +
+        '}\n' +
+        '/* a switch that is off: a darker knob and border than in Bootstrap */\n' +
+        'html:not([data-bs-theme=dark]) .form-switch .form-check-input:not(:checked):not(:focus) {\n' +
+        '  border-color: #a1a1aa;\n' +
+        '  --bs-form-switch-bg: url("data:image/svg+xml,%3csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'-4 -4 8 8\'%3e%3ccircle r=\'3\' fill=\'rgba%280, 0, 0, 0.55%29\'/%3e%3c/svg%3e");\n' +
+        '}\n' +
+        '[data-bs-theme=dark] .form-switch .form-check-input:not(:checked):not(:focus) {\n' +
+        '  border-color: #71717a;\n' +
+        '  --bs-form-switch-bg: url("data:image/svg+xml,%3csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'-4 -4 8 8\'%3e%3ccircle r=\'3\' fill=\'rgba%28255, 255, 255, 0.6%29\'/%3e%3c/svg%3e");\n' +
+        '}\n' +
+        '/* navbar links (e.g. Share): darker than the 65% of Bootstrap */\n' +
+        '.navbar {\n' +
+        '  --bs-navbar-color: rgba(var(--bs-emphasis-color-rgb), .8);\n' +
+        '}\n' +
+        '[data-bs-theme=dark] {\n' +
+        '  --bs-body-bg: #18181b;\n' +
+        '  --bs-body-bg-rgb: 24, 24, 27;\n' +
+        '  --bs-secondary-bg: #27272a;\n' +
+        '  --bs-secondary-bg-rgb: 39, 39, 42;\n' +
+        '  --bs-tertiary-bg: #1f1f23;\n' +
+        '  --bs-tertiary-bg-rgb: 31, 31, 35;\n' +
+        '  --item-background: #2a2a2e;\n' +
+        '}\n' +
+        ':root {\n' +
+        '  accent-color: var(--bs-primary);\n' +
+        '  --item-border: 0;\n' +
+        '  --item-radius: .5rem;\n' +
+        '  --item-hover-scale: 100%;\n' +
+        '  --overlay-background: linear-gradient(transparent, rgba(0, 0, 0, .65));\n' +
+        '  --overlay-hover-background: linear-gradient(transparent, rgba(0, 0, 0, .85));\n' +
+        '  --overlay-text-shadow: 0 1px 2px rgba(0, 0, 0, .6);\n' +
+        '  --overlay-font-size: .875rem;\n' +
+        '  --overlay-button-background: rgba(0, 0, 0, .35);\n' +
+        '  --overlay-button-hover-background: rgba(0, 0, 0, .6);\n' +
+        '  --lightbox-title-background: transparent;\n' +
+        '  --lightbox-title-opacity: .9;\n' +
+        '  --lightbox-title-text-shadow: 0 1px 3px rgba(0, 0, 0, .8);\n' +
+        '  --popover-border: 1px solid var(--bs-border-color);\n' +
+        '  --popover-shadow: 0 1px 2px rgba(0, 0, 0, .12), 0 8px 24px rgba(0, 0, 0, .18);\n' +
+        '  --separator-color: var(--bs-border-color);\n' +
+        '  --transition-easing: cubic-bezier(.2, .8, .2, 1);\n' +
+        '}\n' +
+        '@media (prefers-reduced-motion: no-preference) {\n' +
+        '  :root {\n' +
+        '    --item-hover-image-scale: 104%;\n' +
+        '    --fade-in-duration: .3s;\n' +
+        '  }\n' +
+        '}'
+    }];
+
+  static isBuiltInTheme(name: string | undefined): boolean {
+    return ThemesConfig.BUILT_IN_THEMES.some(th => th.name === name);
+  }
+
+  /**
+   * Puts the built-in themes (unchanged, first) into availableThemes, keeping the custom ones after them.
+   */
+  static applyBuiltInThemes(themes: ThemesConfig): void {
+    const custom = (themes.availableThemes || []).filter(th => !ThemesConfig.isBuiltInTheme(th.name))
+      .map(th => new ThemeConfig(th.name, th.theme));
+    themes.availableThemes = [...ThemesConfig.BUILT_IN_THEMES.map(th => new ThemeConfig(th.name, th.theme)), ...custom];
+  }
+
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Enable`,
       githubIssue: 642
-    } as TAGS,
+    },
     description: $localize`Enable themes and color modes.`
   })
   enabled: boolean = true;
@@ -1099,7 +1314,7 @@ export class ThemesConfig {
     tags: {
       name: $localize`Default theme mode`,
       uiDisabled: (sb: ThemesConfig) => !sb.enabled,
-    } as TAGS,
+    },
     description: $localize`Sets the default theme mode that is used for the application.`
   })
   defaultMode: ThemeModes = ThemeModes.auto;
@@ -1110,34 +1325,22 @@ export class ThemesConfig {
       name: $localize`Selected theme`,
       uiDisabled: (sb: ThemesConfig) => !sb.enabled,
       uiType: 'ThemeSelector'
-    } as TAGS,
+    },
     description: $localize`Selected theme to use on the site.`
   })
-  selectedTheme: 'default' | string = 'classic';
+  selectedTheme: string = 'modern';
 
   @ConfigProperty({
+    type: 'array',
     arrayType: ThemeConfig,
     tags: {
       name: $localize`Selected theme CSS`, //this is a 'hack' to the UI settings. UI will only show the selected setting's CSS
       uiDisabled: (sb: ThemesConfig) => !sb.enabled,
       relevant: (c: ThemesConfig) => c.selectedTheme !== 'default',
-    } as TAGS,
+    },
     description: $localize`Adds these CSS settings as it is to the end of the body tag of the page.`
   })
-  availableThemes: ThemeConfig[] = [
-    new ThemeConfig(
-      'classic',
-      ':root nav.navbar {\n' +
-      '--bs-navbar-color: rgba(255, 255, 255, 0.55);\n' +
-      '--bs-navbar-hover-color: rgba(255, 255, 255, 0.75);\n' +
-      '--bs-navbar-disabled-color: rgba(255, 255, 255, 0.25);\n' +
-      '--bs-navbar-active-color: #fff;\n' +
-      '--bs-navbar-brand-color: #fff;\n' +
-      '--bs-navbar-brand-hover-color: #fff;\n' +
-      '--bs-bg-opacity: 1;\n' +
-      'background-color: rgba(var(--bs-dark-rgb), var(--bs-bg-opacity)) !important;\n' +
-      '}'
-    )];
+  availableThemes: ThemeConfig[] = ThemesConfig.BUILT_IN_THEMES.map(th => new ThemeConfig(th.name, th.theme));
 }
 
 
@@ -1169,12 +1372,14 @@ export class ClientGalleryConfig {
   flowVoidColor: string = '#4e4636';
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {name: $localize`竖图流 · 加载 720 底图`, priority: ConfigPriority.basic},
     description: $localize`打开时：每张先挂一张 720 缩略图打底，滑过去立刻有东西看。关掉后竖图流完全不请求 720，窗口内每张直接取高清档，省下每张一次的缩略图解码（甩动时尤其省 CPU）。代价是滑到新的一张时先看到底色。`
   })
   flowLowEnabled: boolean = true;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Cache`,
       priority: ConfigPriority.underTheHood,
@@ -1182,16 +1387,9 @@ export class ClientGalleryConfig {
     description: $localize`Caches directory contents and search results for better performance.`
   })
   enableCache: boolean = true;
-  @ConfigProperty({
-    tags: {
-      name: $localize`Scroll based thumbnail generation`,
-      priority: ConfigPriority.advanced,
-    },
-    description: $localize`Those thumbnails get higher priority that are visible on the screen.`
-  })
-  enableOnScrollRendering: boolean = true;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Sort directories by date`,
       priority: ConfigPriority.advanced,
@@ -1201,6 +1399,7 @@ export class ClientGalleryConfig {
   enableDirectorySortingByDate: boolean = false;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Ignore timestamp offsets (use local time)`,
       priority: ConfigPriority.advanced,
@@ -1213,6 +1412,7 @@ export class ClientGalleryConfig {
 
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`On scroll thumbnail prioritising`,
       priority: ConfigPriority.underTheHood,
@@ -1221,14 +1421,16 @@ export class ClientGalleryConfig {
   })
   enableOnScrollThumbnailPrioritising: boolean = true;
   @ConfigProperty({
+    type: NavBarConfig,
     tags: {
       name: $localize`Navigation bar`,
       uiIcon: 'ionMenuOutline',
       priority: ConfigPriority.advanced,
-    } as TAGS
+    }
   })
   NavBar: NavBarConfig = new NavBarConfig();
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Caption first naming`,
       priority: ConfigPriority.advanced,
@@ -1239,25 +1441,28 @@ export class ClientGalleryConfig {
 
 
   @ConfigProperty({
+    type: ClientLightboxConfig,
     tags: {
       name: $localize`Lightbox`,
       uiIcon: 'ionImageOutline',
       priority: ConfigPriority.advanced,
-    } as TAGS,
+    },
     description: $localize`Photo and video preview window.`
   })
   Lightbox: ClientLightboxConfig = new ClientLightboxConfig();
 
   @ConfigProperty({
+    type: ThemesConfig,
     tags: {
       name: $localize`Themes`,
       uiIcon: 'ionBrushOutline',
       priority: ConfigPriority.advanced,
-    } as TAGS,
+    },
     description: $localize`Pigallery2 uses Bootstrap 5.3 (https://getbootstrap.com/docs/5.3) for design (css, layout). In dark mode it sets 'data-bs-theme="dark"' to the <html> to take advantage bootstrap's color modes. For theming, read more at: https://getbootstrap.com/docs/5.3/customize/color-modes/`
   })
   Themes: ThemesConfig = new ThemesConfig();
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Inline blog starts open`,
       priority: ConfigPriority.advanced,
@@ -1268,6 +1473,7 @@ export class ClientGalleryConfig {
   InlineBlogStartsOpen: boolean = false;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Top blog starts open`,
       priority: ConfigPriority.advanced,
@@ -1278,10 +1484,11 @@ export class ClientGalleryConfig {
   TopBlogStartsOpen: boolean = false;
 
   @ConfigProperty({
+    type: AutoUpdateConfig,
     tags: {
       name: $localize`Auto update`,
       priority: ConfigPriority.advanced,
-    } as TAGS,
+    },
     description: $localize`makes the gallery poll the backend for new photos in the given directory or search`
   })
   AutoUpdate: AutoUpdateConfig = new AutoUpdateConfig();
@@ -1290,6 +1497,7 @@ export class ClientGalleryConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientVideoConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Enable`,
       priority: ConfigPriority.advanced,
@@ -1298,19 +1506,21 @@ export class ClientVideoConfig {
   })
   enabled: boolean = true;
   @ConfigProperty({
+    type: 'array',
     arrayType: 'string',
     tags: {
       name: $localize`Supported formats with transcoding`,
       priority: ConfigPriority.underTheHood,
       uiDisabled: (sb: ClientVideoConfig) => !sb.enabled,
       uiResetNeeded: {db: true}
-    } as TAGS,
+    },
     description: $localize`Video formats that are supported after transcoding (with the built-in ffmpeg support).`
   })
   supportedFormatsWithTranscoding: string[] = ['avi', 'mkv', 'mov', 'wmv', 'flv', 'mts', 'm2ts', 'mpg', '3gp', 'm4v', 'mpeg', 'vob', 'divx', 'xvid', 'ts'];
   // Browser-supported video formats
   // Read more: https://www.w3schools.com/html/html5_video.asp
   @ConfigProperty({
+    type: 'array',
     arrayType: 'string',
     tags: {
       name: $localize`Supported formats without transcoding`,
@@ -1350,16 +1560,18 @@ export class ClientPhotoConfig {
   personThumbnailSize: number = 200;
 
   @ConfigProperty({
+    type: 'array',
     arrayType: 'unsignedInt', tags: {
       name: $localize`Thumbnail and photo preview sizes`,
       priority: ConfigPriority.advanced,
       githubIssue: 806
-    } as TAGS,
+    },
     description: $localize`Size of the thumbnails and photo previews. The best matching size will be used (smaller for photo and video thumbnail, bigger for photo preview). More sizes give better quality, but use more storage and CPU to render. If size is 240, that shorter side of the thumbnail will be 240 pixels.`,
   })
   thumbnailSizes: number[] = [320, 540, 1080, 2160];
 
   @ConfigProperty({
+    type: 'unsignedInt',
     volatile: true,
     description: 'Updated to match the number of CPUs. This manny thumbnail will be concurrently generated.',
   })
@@ -1368,6 +1580,7 @@ export class ClientPhotoConfig {
 
   @ConfigProperty({
 
+    type: 'unsignedInt',
     tags: {
       name: $localize`Concurrent photo generation limit`,
       priority: ConfigPriority.underTheHood,
@@ -1378,6 +1591,7 @@ export class ClientPhotoConfig {
   concurrentThumbnailGenerationsLimit: number = 0;
 
   @ConfigProperty({
+    type: 'array',
     arrayType: 'string',
     tags: {
       name: $localize`Supported photo formats`,
@@ -1386,14 +1600,14 @@ export class ClientPhotoConfig {
     },
     description: $localize`Photo formats that are supported. Browser needs to support these formats natively. Also sharp (libvips) package should be able to convert these formats.`,
   })
-  supportedFormats: string[] = ['gif', 'jpeg', 'jpg', 'jpe', 'png', 'webp', 'svg', 'avif', 'heic', 'dng', 'arw', 'tiff'];
+  supportedFormats: string[] = ['gif', 'jpeg', 'jpg', 'jpe', 'png', 'webp', 'svg', 'avif', 'heic', 'dng', 'arw', 'tiff', 'jxl'];
 
   /**
    * Generates a map for bitwise operation from icon and normal thumbnails
    */
-  generateThumbnailMap(): { [key: number]: number } {
-    const m: { [key: number]: number } = {};
-    [this.iconSize, ...this.thumbnailSizes.sort()].forEach((v, i) => {
+  generateThumbnailMap(): Record<number, number> {
+    const m: Record<number, number> = {};
+    [this.iconSize, ...[...this.thumbnailSizes].sort()].forEach((v, i) => {
       m[v] = Math.pow(2, i + 1);
     });
     return m;
@@ -1410,11 +1624,12 @@ export class ClientPhotoConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientGPXCompressingConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Enable GPX compressing`,
       priority: ConfigPriority.advanced,
       githubIssue: 504,
-      uiDisabled: (sc: any, c: ClientConfig) => !c.Map.enabled
+      uiDisabled: (sc: unknown, c: ClientConfig) => !c.Map.enabled
     },
     description: $localize`Enables lossy (based on delta time and distance. Too frequent points are removed) GPX compression.`
   })
@@ -1422,8 +1637,23 @@ export class ClientGPXCompressingConfig {
 }
 
 @SubConfigClass({tags: {client: true}, softReadonly: true})
+export class ClientLivePhotoConfig {
+  @ConfigProperty({
+    type: 'boolean',
+    tags: {
+      name: $localize`Enable`,
+      priority: ConfigPriority.advanced,
+      githubIssue: 609
+    },
+    description: $localize`Pairs Apple Live Photo still images with their companion video clips using Content Identifier metadata.`
+  })
+  enabled: boolean = true;
+}
+
+@SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientMediaConfig {
   @ConfigProperty({
+    type: ClientVideoConfig,
     tags: {
       name: $localize`Video`,
       priority: ConfigPriority.advanced
@@ -1431,37 +1661,49 @@ export class ClientMediaConfig {
   })
   Video: ClientVideoConfig = new ClientVideoConfig();
   @ConfigProperty({
+    type: ClientPhotoConfig,
     tags: {
       name: $localize`Photo`,
       priority: ConfigPriority.advanced
     }
   })
   Photo: ClientPhotoConfig = new ClientPhotoConfig();
+  @ConfigProperty({
+    type: ClientLivePhotoConfig,
+    tags: {
+      name: $localize`Live Photo`,
+      priority: ConfigPriority.advanced
+    }
+  })
+  LivePhoto: ClientLivePhotoConfig = new ClientLivePhotoConfig();
 }
 
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientMetaFileConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`*.gpx files`,
       priority: ConfigPriority.advanced,
       uiResetNeeded: {db: true},
-      uiDisabled: (sb, c) => !c.Map.enabled
-    } as TAGS,
+      uiDisabled: (sb: ClientMetaFileConfig, c: ClientConfig) => !c.Map.enabled
+    },
     description: $localize`Reads *.gpx files and renders them on the map.`
   })
   gpx: boolean = true;
 
   @ConfigProperty({
+    type: ClientGPXCompressingConfig,
     tags: {
       name: $localize`GPX compression`,
       priority: ConfigPriority.advanced,
-      uiDisabled: (sb, c) => !c.Map.enabled || !sb.gpx
-    } as TAGS
+      uiDisabled: (sb: ClientMetaFileConfig, c: ClientConfig) => !c.Map.enabled || !sb.gpx
+    }
   })
   GPXCompressing: ClientGPXCompressingConfig = new ClientGPXCompressingConfig();
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Markdown files`,
       uiResetNeeded: {db: true},
@@ -1472,6 +1714,7 @@ export class ClientMetaFileConfig {
   markdown: boolean = true;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`*.pg2conf files`,
       uiResetNeeded: {db: true},
@@ -1481,6 +1724,7 @@ export class ClientMetaFileConfig {
   })
   pg2conf: boolean = true;
   @ConfigProperty({
+    type: 'array',
     arrayType: 'string',
     tags: {
       name: $localize`Supported formats`,
@@ -1495,6 +1739,7 @@ export class ClientMetaFileConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientFacesConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Enabled`,
       priority: ConfigPriority.advanced,
@@ -1505,27 +1750,31 @@ export class ClientFacesConfig {
 
 
   @ConfigProperty({
+    type: ClientFaceSortingConfig,
     tags: {
       name: $localize`Default sorting`,
       priority: ConfigPriority.advanced,
-    } as TAGS,
+    },
     description: $localize`Default sorting on the faces page`
   })
   sorting: ClientFaceSortingConfig = new ClientFaceSortingConfig();
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Override keywords`,
       priority: ConfigPriority.underTheHood,
       uiResetNeeded: {db: true}
-    } as TAGS,
+    },
     description: $localize`If a photo has the same face (person) name and keyword, the app removes the duplicate, keeping the face only.`
   })
   keywordsToPersons: boolean = true;
   @ConfigProperty({
     type: UserRoles, tags: {
       name: $localize`Face starring right`,
-      priority: ConfigPriority.underTheHood
+      priority: ConfigPriority.underTheHood,
+      // the person routes read it when they are registered
+      uiResetNeeded: {server: true}
     },
     description: $localize`Required minimum right to star (favourite) a face.`
   })
@@ -1533,7 +1782,9 @@ export class ClientFacesConfig {
   @ConfigProperty({
     type: UserRoles, tags: {
       name: $localize`Face listing right`,
-      priority: ConfigPriority.underTheHood
+      priority: ConfigPriority.underTheHood,
+      // the person routes read it when they are registered
+      uiResetNeeded: {server: true}
     },
     description: $localize`Required minimum right to show the faces tab.`
   })
@@ -1544,23 +1795,26 @@ export class ClientFacesConfig {
 export class ClientServiceConfig {
 
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`Page title`
-    } as TAGS
+    }
   })
   applicationTitle: string = 'PiGallery 2';
 
   @ConfigProperty({
+    type: 'string',
     description: $localize`If you access the page from local network it's good to know the public url for creating sharing link.`,
     tags: {
       name: $localize`Page public url`,
       hint: typeof window !== 'undefined' ? window?.origin : '',
       uiOptional: true
-    } as TAGS
+    }
   })
   publicUrl: string = '';
 
   @ConfigProperty({
+    type: 'string',
     description: $localize`If you access the gallery under a sub url (like: https://mydomain.com/myGallery), set it here. If it is not working you might miss the '/' from the beginning of the url.`,
     tags: {
       name: $localize`Url Base`,
@@ -1569,11 +1823,12 @@ export class ClientServiceConfig {
       priority: ConfigPriority.advanced,
       uiOptional: true,
       githubIssue: 854
-    } as TAGS
+    }
   })
   urlBase: string = '';
 
   @ConfigProperty({
+    type: 'string',
     description: 'PiGallery api path.',
     tags: {
       name: $localize`Api path`,
@@ -1583,10 +1838,11 @@ export class ClientServiceConfig {
   })
   apiPath: string = '/pgapi';
 
-  @ConfigProperty({arrayType: 'string', volatile: true})
+  @ConfigProperty({type: 'array', arrayType: 'string', volatile: true})
   languages: string[] | undefined;
 
   @ConfigProperty({
+    type: 'string',
     description: $localize`Injects the content of this between the <head></head> HTML tags of the app. (You can use it to add analytics or custom code to the app).`,
     tags: {
       name: $localize`Custom HTML Head`,
@@ -1606,7 +1862,7 @@ export class ClientServiceConfig {
       uiType: 'SVGIconConfig',
       priority: ConfigPriority.advanced,
       githubIssue: 1028,
-    } as TAGS,
+    },
     description: $localize`Sets the icon of the app. Rendered icons are cached in the tmp folder.`,
   })
     // source: https://icons.getbootstrap.com/
@@ -1614,6 +1870,7 @@ export class ClientServiceConfig {
 
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Reload client on server update`,
       priority: ConfigPriority.underTheHood,
@@ -1622,12 +1879,56 @@ export class ClientServiceConfig {
     description: $localize`If set the UI will auto reload when client related config changed or the app was restarted (except when the UI shows the settings page).`,
   })
   reloadClientOnServerUpdate: boolean = true;
+
+  @ConfigProperty({
+    type: 'boolean',
+    tags: {
+      name: $localize`Hide sponsor links`,
+      priority: ConfigPriority.underTheHood,
+    },
+    description: $localize`Hides the links that ask for supporting the development of PiGallery2 (on the about page and in the release notes).`,
+  })
+  hideSponsorLinks: boolean = false;
+
+  /**
+   * Normalized urlBase: '' or a path with a leading and no trailing '/' (e.g.: '/myGallery').
+   */
+  getUrlBase(): string {
+    const base = (this.urlBase || '').trim().replace(/^\/+|\/+$/g, '');
+    return base ? '/' + base : '';
+  }
+
+  /**
+   * Host relative url of the app, respecting urlBase.
+   * E.g.: getAppUrl() -> '/myGallery/', getAppUrl('/share/', key) -> '/myGallery/share/key'
+   */
+  getAppUrl(...parts: string[]): string {
+    // concatUrls returns '.' for empty input
+    const path = Utils.concatUrls(...parts).replace(/^(\.?\/)+/, '');
+    return this.getUrlBase() + '/' + (path === '.' ? '' : path);
+  }
+
+  /**
+   * Host relative url of the api, respecting urlBase. E.g.: '/myGallery/pgapi/gallery/content'
+   */
+  getApiUrl(...parts: string[]): string {
+    return this.getAppUrl(this.apiPath, ...parts);
+  }
+
+  /**
+   * Url of the app that can be shared with others: publicUrl + urlBase + parts.
+   * If publicUrl is not set (e.g.: on the server side) it is host relative.
+   */
+  getPublicUrl(...parts: string[]): string {
+    return (this.publicUrl || '').trim().replace(/\/+$/, '') + this.getAppUrl(...parts);
+  }
 }
 
 
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientUserOIDCConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Enabled`,
       priority: ConfigPriority.advanced,
@@ -1637,13 +1938,14 @@ export class ClientUserOIDCConfig {
   enabled: boolean = false;
 
   @ConfigProperty({
+    type: 'string',
     tags: {
       name: $localize`Display name`,
       priority: ConfigPriority.advanced,
       uiOptional: true,
-      relevant: (c: any) => c.enabled,
+      relevant: (c: ClientUserOIDCConfig) => c.enabled,
       hint: 'Authentik'
-    } as TAGS,
+    },
     description: $localize`Shown on the login button (client-visible).`
   })
   displayName: string = '';
@@ -1653,6 +1955,7 @@ export class ClientUserOIDCConfig {
 export class ClientUserConfig {
 
   @ConfigProperty<boolean, ClientConfig>({
+    type: 'boolean',
     onNewValue: (value, config) => {
       if (config && value === false) {
         config.Sharing.enabled = false;
@@ -1671,13 +1974,14 @@ export class ClientUserConfig {
       name: $localize`Default user right`,
       priority: ConfigPriority.advanced,
       uiResetNeeded: {server: true},
-      relevant: (c: any) => c.authenticationRequired === false
+      relevant: (c: ClientUserConfig) => c.authenticationRequired === false
     },
     description: $localize`Default user right when password protection is disabled.`,
   })
   unAuthenticatedUserRole: UserRoles = UserRoles.Admin;
 
   @ConfigProperty({
+    type: ClientUserOIDCConfig,
     tags: {
       name: $localize`OpenID Connect`,
       priority: ConfigPriority.advanced,
@@ -1694,6 +1998,7 @@ export class ClientUserConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientExtensionsConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Enabled`,
       priority: ConfigPriority.advanced,
@@ -1705,6 +2010,7 @@ export class ClientExtensionsConfig {
 @SubConfigClass({tags: {client: true}, softReadonly: true})
 export class ClientUploadConfig {
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Enabled`,
     }
@@ -1715,44 +2021,72 @@ export class ClientUploadConfig {
     type: UserRoles,
     tags: {
       name: $localize`Minimum user role`,
+      // the upload route reads it when it is registered
+      uiResetNeeded: {server: true}
     },
     description: $localize`Minimum user role to enable file upload.`
   })
   minimumRole: UserRoles = UserRoles.Admin;
 
   @ConfigProperty({
+    type: 'boolean',
     tags: {
       name: $localize`Require uploader.pg2conf`,
     },
     description: $localize`Only enable upload in folder where an ".uploader.pg2conf" is present in the folder.`
   })
   enforcedDirectoryConfig: boolean = false;
+
+  @ConfigProperty({
+    type: 'unsignedInt', min: 1,
+    tags: {
+      name: $localize`Maximum file size`,
+      priority: ConfigPriority.advanced,
+      githubIssue: 1314,
+      unit: 'MB'
+    },
+    description: $localize`Larger files are not uploaded. A reverse proxy in front of the gallery has its own limit (e.g. client_max_body_size of nginx): set it at least this high.`
+  })
+  maxFileSizeMB: number = 500;
+
+  @ConfigProperty({
+    type: 'array',
+    arrayType: 'string',
+    tags: {
+      name: $localize`Blocked extensions`,
+      priority: ConfigPriority.underTheHood,
+    },
+    description: $localize`Files with these extensions cannot be uploaded, even if they are supported. *.pg2conf files control sorting, saved searches and upload permission of a folder, *.svg files can contain scripts.`
+  })
+  blockedExtensions: string[] = ['pg2conf', 'svg'];
 }
 
 @SubConfigClass<TAGS>({tags: {client: true}, softReadonly: true})
 export class ClientConfig {
 
-  @ConfigProperty()
+  @ConfigProperty({type: ClientServiceConfig})
   Server: ClientServiceConfig = new ClientServiceConfig();
 
-  @ConfigProperty()
+  @ConfigProperty({type: ClientUserConfig})
   Users: ClientUserConfig = new ClientUserConfig();
 
   @ConfigProperty({
+    type: ClientGalleryConfig,
     tags: {
       name: $localize`Gallery`,
       uiIcon: 'ionBrowsersOutline'
-    } as TAGS,
+    },
   })
   Gallery: ClientGalleryConfig = new ClientGalleryConfig();
 
-  @ConfigProperty()
+  @ConfigProperty({type: ClientMediaConfig})
   Media: ClientMediaConfig = new ClientMediaConfig();
 
-  @ConfigProperty()
+  @ConfigProperty({type: ClientMetaFileConfig})
   MetaFile: ClientMetaFileConfig = new ClientMetaFileConfig();
 
   @ConfigProperty({
+    type: ClientAlbumConfig,
     tags: {
       name: $localize`Album`,
       uiIcon: 'ionAlbumsOutline',
@@ -1760,61 +2094,67 @@ export class ClientConfig {
         job: DefaultsJobs[DefaultsJobs['Album Reset']],
         hideProgress: true
       }]
-    } as TAGS,
+    },
   })
   Album: ClientAlbumConfig = new ClientAlbumConfig();
 
   @ConfigProperty({
+    type: ClientSearchConfig,
     tags: {
       name: $localize`Search`,
       uiIcon: 'ionSearchOutline'
-    } as TAGS,
+    },
   })
   Search: ClientSearchConfig = new ClientSearchConfig();
 
-  @ConfigProperty()
+  @ConfigProperty({type: ClientSharingConfig})
   Sharing: ClientSharingConfig = new ClientSharingConfig();
 
   @ConfigProperty({
+    type: ClientMapConfig,
     tags: {
       name: $localize`Map`,
       uiIcon: 'ionLocationOutline'
-    } as TAGS,
+    },
   })
   Map: ClientMapConfig = new ClientMapConfig();
 
   @ConfigProperty({
+    type: ClientFacesConfig,
     tags: {
       name: $localize`Faces`,
       uiIcon: 'ionPeopleOutline'
-    } as TAGS,
+    },
   })
   Faces: ClientFacesConfig = new ClientFacesConfig();
 
   @ConfigProperty({
+    type: ClientRandomPhotoConfig,
     tags: {
       name: $localize`Random photo`,
       uiIcon: 'ionShuffleOutline',
       githubIssue: 392
-    } as TAGS,
+    },
     description: $localize`This feature enables you to generate 'random photo' urls. That URL returns a photo random selected from your gallery. You can use the url with 3rd party application like random changing desktop background. Note: With the current implementation, random link also requires login.`
   })
   RandomPhoto: ClientRandomPhotoConfig = new ClientRandomPhotoConfig();
 
 
   @ConfigProperty({
+    type: ClientExtensionsConfig,
     tags: {
       name: $localize`Extensions`,
       uiIcon: 'ionExtensionPuzzleOutline'
-    } as TAGS,
+    },
   })
   Extensions: ClientExtensionsConfig = new ClientExtensionsConfig();
 
   @ConfigProperty({
+    type: ClientUploadConfig,
     tags: {
       name: $localize`Upload`,
       uiIcon: 'ionCloudUploadOutline'
-    } as TAGS,
+    },
   })
   Upload: ClientUploadConfig = new ClientUploadConfig();
 }

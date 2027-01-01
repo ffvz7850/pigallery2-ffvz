@@ -32,16 +32,13 @@ const FLOW_DEFAULTS: FlowTuning = {
 export function readTuning(): FlowTuning {
   const out: FlowTuning = {...FLOW_DEFAULTS};
   try {
-    const gallery = (Config as unknown as {Gallery?: Record<string, unknown>}).Gallery;
-    if (gallery) {
-      const color = gallery.flowVoidColor;
-      if (typeof color === 'string' && /^#[0-9a-fA-F]{6}$/.test(color)) {
-        out.voidColor = color;
-      }
-      const low = gallery.flowLowEnabled;
-      if (typeof low === 'boolean' || low === 'true' || low === 'false') {
-        out.lowEnabled = low === true || low === 'true';
-      }
+    const color: unknown = Config.Gallery?.flowVoidColor;
+    if (typeof color === 'string' && /^#[0-9a-fA-F]{6}$/.test(color)) {
+      out.voidColor = color;
+    }
+    const low: unknown = Config.Gallery?.flowLowEnabled;
+    if (typeof low === 'boolean' || low === 'true' || low === 'false') {
+      out.lowEnabled = low === true || low === 'true';
     }
   } catch (e) {
     // Config 未初始化时不阻塞组件

@@ -6,13 +6,12 @@ import {
   HostListener,
   OnDestroy,
   Output,
-  ViewChild,
+  inject,
+  viewChild,
 } from '@angular/core';
-import {NgFor, NgIf} from '@angular/common';
 import {GridMedia} from '../../grid/GridMedia';
 import {MediaDTO} from '../../../../../../common/entities/MediaDTO';
 import {Config} from '../../../../../../common/config/public/Config';
-import {Utils} from '../../../../../../common/Utils';
 import {
   alignPreviewEdge,
   FAST_RATE,
@@ -105,12 +104,11 @@ const PREGEN_DELAY_MAX = 6;
 @Component({
   selector: 'app-gallery-lightbox-flow',
   templateUrl: './vertical-flow.lightbox.gallery.component.html',
-  styleUrls: ['./vertical-flow.lightbox.gallery.component.css'],
-  imports: [NgFor, NgIf],
+  styleUrl: './vertical-flow.lightbox.gallery.component.css',
 })
 export class VerticalFlowLightboxComponent implements OnDestroy {
-  @ViewChild('scroll', {static: false}) scrollRef: ElementRef;
-  @Output() closed = new EventEmitter<GridMedia>();
+  readonly scrollRef = viewChild<ElementRef<HTMLElement>>('scroll');
+  @Output() closed = new EventEmitter<GridMedia | null>();
 
   public opened = false;
 
@@ -138,29 +136,29 @@ export class VerticalFlowLightboxComponent implements OnDestroy {
   private pinned = false;
   private pinIndex = 0;
   private pinY = 0;
-  private rafId: number = null;
-  private frameId: number = null;
-  private resizeTimer: number = null;
+  private rafId: number | null = null;
+  private frameId: number | null = null;
+  private resizeTimer: number | null = null;
   /**
    * 快速甩动中：不给非当前张绑 2160、推迟比例重排、掐掉预热队列。
    * 只驱动行为，不驱动样式（曾经的短淡入 class 已随 720 底图方案删掉）。
    */
   private fastScrolling = false;
-  private fastTimer: number = null;
+  private fastTimer: number | null = null;
   private fastUntil = 0;
   private lastScrollTime = 0;
   private lastScrollTop = 0;
   /** 同一帧内多张图 load 完，比例纠正合并成一次 rebuild */
   private pendingRatios = new Map<FlowItem, number>();
-  private ratioRafId: number = null;
+  private ratioRafId: number | null = null;
   /** 甩动中已解码、等停手才放行的项（延迟清晰化） */
   private pendingReveal = new Set<FlowItem>();
   /** 预热代次：每次重开 / 改参数都 +1，旧队列的回调看到代次变了就停 */
   private preGenToken = 0;
   /** 预热请求的中断句柄：换锚点 / 开始甩动时把还在排队的预热掐掉，把名额让给当前张 */
-  private preGenAbort: AbortController = null;
+  private preGenAbort: AbortController | null = null;
   /** 页面被双指放大（原生缩放）时升高清档 */
-  private vvHandler: () => void = null;
+  private vvHandler: (() => void) | null = null;
   /** 兜底：有些 webview 里没有 visualViewport，用两指距离变化判断 */
   private pinchDist = 0;
   /** 预热队列是从哪一张开始的；锚点跑远了要重排 */
@@ -168,8 +166,8 @@ export class VerticalFlowLightboxComponent implements OnDestroy {
   /** 预热延迟计时器（无底图模式下等首屏先拿名额，见 schedulePreGen） */
   private preGenTimer: number | null = null;
 
-  constructor(private cd: ChangeDetectorRef, private host: ElementRef) {
-  }
+  private cd = inject(ChangeDetectorRef);
+  private host = inject<ElementRef<HTMLElement>>(ElementRef);
 
   get CurrentIndex(): number {
     return this.current;
@@ -228,7 +226,7 @@ export class VerticalFlowLightboxComponent implements OnDestroy {
   }
 
   /** 关闭并返回最后看到的那张（可重复调用） */
-  public close(): GridMedia {
+  public close(): GridMedia | null {
     if (!this.opened) {
       return null;
     }
@@ -368,7 +366,7 @@ export class VerticalFlowLightboxComponent implements OnDestroy {
    * 关于首次绑定：短边超过阈值时走「临时预览档」——服务端在内存里现生成、不落盘。
    * 一张 8736px 的图解码要 2.4 s、位图几百 MB；2160 档约 0.6MB、解码几十毫秒。
    */
-  public fullSrcOf(w: FlowWindowItem): string {
+  public fullSrcOf(w: FlowWindowItem): string | null {
     const it = w.item;
     if (!it.gridMedia.isPhoto()) {
       return null;
@@ -609,10 +607,6 @@ export class VerticalFlowLightboxComponent implements OnDestroy {
     this.cd.detectChanges();
   }
 
-  public trackIndex(_: number, w: FlowWindowItem): number {
-    return w.index;
-  }
-
   // ------------------------------------------------------------------ 内部
 
   /** 界面缩放（50~150）→ 抵消系数（0.8 → 1.25，100 → 1） */
@@ -630,8 +624,8 @@ export class VerticalFlowLightboxComponent implements OnDestroy {
     return size.width / size.height;
   }
 
-  private scroller(): HTMLElement {
-    return this.scrollRef?.nativeElement ?? null;
+  private scroller(): HTMLElement | null {
+    return this.scrollRef()?.nativeElement ?? null;
   }
 
   private fixRatio(item: FlowItem, w: number, h: number): void {
@@ -971,7 +965,7 @@ export class VerticalFlowLightboxComponent implements OnDestroy {
   /** 关灯箱：让服务端把内存里的预览档放掉（这些图本来就不该留在任何地方） */
   private static clearPreviewCache(): void {
     try {
-      fetch(Utils.concatUrls(Config.Server.urlBase, Config.Server.apiPath, '/gallery/preview-cache'), {
+      fetch(Config.Server.getApiUrl('/gallery/preview-cache'), {
         cache: 'no-store',
         keepalive: true,
       }).catch((): void => undefined);
@@ -1030,7 +1024,7 @@ export class VerticalFlowLightboxComponent implements OnDestroy {
 
   /** 把底色写到宿主（设置页唯一需要运行时下发的样式）；淡入时长是固定值，写在 CSS 里 */
   private applyVoidColor(): void {
-    const el = this.host?.nativeElement as HTMLElement;
+    const el = this.host.nativeElement;
     if (!el) {
       return;
     }

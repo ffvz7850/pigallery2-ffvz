@@ -1,4 +1,4 @@
-import {Entity, Index, ManyToOne, PrimaryGeneratedColumn} from 'typeorm';
+import {Column, Entity, Index, ManyToOne, PrimaryGeneratedColumn} from 'typeorm';
 import {PersonEntry} from './PersonEntry';
 import {MediaEntity} from '../MediaEntity';
 
@@ -10,19 +10,23 @@ import {MediaEntity} from '../MediaEntity';
 export class PersonJunctionTable {
   @Index()
   @PrimaryGeneratedColumn({unsigned: true})
-  id: number;
+  id!: number;
 
   @Index()
   @ManyToOne(() => MediaEntity, (media) => media.metadata.faces, {
     onDelete: 'CASCADE',
     nullable: false,
   })
-  media: MediaEntity;
+  media!: MediaEntity;
 
   @Index()
   @ManyToOne(() => PersonEntry, (person) => person.faces, {
     onDelete: 'CASCADE',
     nullable: false,
   })
-  person: PersonEntry;
+  person!: PersonEntry;
+
+  // a face thumbnail can be cut out of the media: it is a photo, and the face has a region on it
+  @Column({default: false})
+  hasThumbnail!: boolean;
 }

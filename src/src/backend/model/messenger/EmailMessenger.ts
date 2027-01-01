@@ -13,7 +13,7 @@ export class EmailMessenger extends Messenger<{
   emailText: string,
 }> {
   public readonly Name = DefaultMessengers[DefaultMessengers.Email];
-  public readonly ConfigTemplate: DynamicConfig[]  = [{
+  public override readonly ConfigTemplate: DynamicConfig[] = [{
     id: 'emailTo',
     type: 'string-array',
     name: backendTexts.emailTo.name,
@@ -36,15 +36,14 @@ export class EmailMessenger extends Messenger<{
 
   constructor() {
     super();
+    const smtp = Config.Messaging.Email.smtp;
     this.transporter = createTransport({
-      host: Config.Messaging.Email.smtp.host,
-      port: Config.Messaging.Email.smtp.port,
-      secure: Config.Messaging.Email.smtp.secure,
-      requireTLS: Config.Messaging.Email.smtp.requireTLS,
-      auth: {
-        user: Config.Messaging.Email.smtp.user,
-        pass: Config.Messaging.Email.smtp.password
-      }
+      host: smtp?.host,
+      port: smtp?.port,
+      secure: smtp?.secure,
+      requireTLS: smtp?.requireTLS,
+      // some servers (e.g. a local relay) need no login; nodemailer fails on empty credentials
+      auth: smtp?.user ? {user: smtp.user, pass: smtp.password} : undefined
     });
   }
 
@@ -53,7 +52,7 @@ export class EmailMessenger extends Messenger<{
     emailTo: string,
     emailSubject: string,
     emailText: string
-  }, media: MediaDTOWithThPath[]) {
+  }, media: MediaDTOWithThPath[]): Promise<void> {
 
     const attachments = [];
     const htmlStart = '<h1 style="text-align: center; margin-bottom: 2em">' + Config.Server.applicationTitle + '</h1>\n' +
@@ -89,12 +88,13 @@ export class EmailMessenger extends Messenger<{
       }
     }
 
-    return await this.transporter.sendMail({
+    await this.transporter.sendMail({
       from: Config.Messaging.Email.emailFrom,
       to: mailSettings.emailTo,
       subject: mailSettings.emailSubject,
       html: htmlStart + htmlMiddle + htmlEnd,
       attachments: attachments
     });
+    return;
   }
 }

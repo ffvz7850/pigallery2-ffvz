@@ -18,6 +18,7 @@ export class UserRouter {
     this.addListUsers(app);
     this.addChangeRole(app);
     this.addChangeSettings(app);
+    this.addUnlinkOidc(app);
   }
 
   private static addLogin(app: Express): void {
@@ -65,6 +66,7 @@ export class UserRouter {
         AuthenticationMWs.authenticate,
         AuthenticationMWs.authorise(UserRoles.Admin),
         UserRequestConstrainsMWs.notSelfRequest,
+        UserRequestConstrainsMWs.notAboveOwnRole,
         UserMWs.deleteUser,
         ServerTimingMWs.addServerTiming,
         RenderingMWs.renderOK
@@ -87,7 +89,9 @@ export class UserRouter {
         Config.Server.apiPath + '/user/:id/role',
         AuthenticationMWs.authenticate,
         AuthenticationMWs.authorise(UserRoles.Admin),
-        UserRequestConstrainsMWs.notSelfRequestOr2Admins,
+        // an admin can't lower their own role, not even when there is an other admin (#1315)
+        UserRequestConstrainsMWs.notSelfRequest,
+        UserRequestConstrainsMWs.notAboveOwnRole,
         UserMWs.changeRole,
         ServerTimingMWs.addServerTiming,
         RenderingMWs.renderOK
@@ -99,7 +103,22 @@ export class UserRouter {
         Config.Server.apiPath + '/user/:id/settings',
         AuthenticationMWs.authenticate,
         AuthenticationMWs.authorise(UserRoles.Admin),
+        UserRequestConstrainsMWs.notAboveOwnRole,
         UserMWs.updateSettings,
+        AuthenticationMWs.refreshSession,
+        ServerTimingMWs.addServerTiming,
+        RenderingMWs.renderOK
+    );
+  }
+
+  private static addUnlinkOidc(app: Express): void {
+    app.delete(
+        Config.Server.apiPath + '/user/:id/oidc',
+        AuthenticationMWs.authenticate,
+        AuthenticationMWs.authorise(UserRoles.Admin),
+        UserRequestConstrainsMWs.notAboveOwnRole,
+        UserMWs.unlinkOidc,
+        AuthenticationMWs.refreshSession,
         ServerTimingMWs.addServerTiming,
         RenderingMWs.renderOK
     );

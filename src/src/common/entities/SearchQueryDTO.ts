@@ -15,9 +15,13 @@ export enum SearchQueryTypes {
 
   distance = 50,
   orientation,
+  media_type,
 
 
   date_pattern = 60,
+
+  // Only inside the server: what an extension replaces its search term with. It has no text form and can't be saved.
+  media_paths = 70,
 
   // TEXT search types
   any_text = 100,
@@ -27,6 +31,7 @@ export enum SearchQueryTypes {
   keyword,
   person,
   position,
+  title,
 
 
 }
@@ -44,6 +49,7 @@ export const TextSearchQueryTypes = [
   SearchQueryTypes.keyword,
   SearchQueryTypes.person,
   SearchQueryTypes.position,
+  SearchQueryTypes.title,
 ];
 export const RangeSearchQueryTypes = [
   SearchQueryTypes.date,
@@ -56,6 +62,7 @@ export const RangeSearchQueryTypes = [
 export const MetadataSearchQueryTypes = [
   SearchQueryTypes.distance,
   SearchQueryTypes.orientation,
+  SearchQueryTypes.media_type,
 ]
   .concat(RangeSearchQueryTypes)
   .concat(TextSearchQueryTypes);
@@ -64,6 +71,7 @@ export const MetadataSearchQueryTypes = [
 export enum TextSearchQueryMatchTypes {
   exact_match = 1,
   like = 2, // default value
+  globMatch = 3, // support for glob * and ? characters. Uses keyword~:"" or !~:"" annotation. !~:() not supported.
 }
 
 export interface SearchQueryDTO {
@@ -96,15 +104,33 @@ export interface SomeOfSearchQuery extends SearchQueryDTO, SearchListQuery {
 
 export interface TextSearch extends NegatableSearchQuery {
   type:
-    | SearchQueryTypes.any_text
+    | SearchQueryTypes.any_text // keyword can be omitted for single word, like match type with any text
     | SearchQueryTypes.person
     | SearchQueryTypes.keyword
     | SearchQueryTypes.position
     | SearchQueryTypes.caption
     | SearchQueryTypes.file_name
-    | SearchQueryTypes.directory;
+    | SearchQueryTypes.directory
+    | SearchQueryTypes.title;
   matchType?: TextSearchQueryMatchTypes;
   value: string;
+}
+
+/**
+ * A text search that always searches for directories.
+ * Directory allow / block lists and the directory query of a sharing are built from these.
+ */
+export interface DirectorySearch extends TextSearch {
+  type: SearchQueryTypes.directory;
+}
+
+/**
+ * Media by their path, relative to the media folder, e.g. '2024/Trip/IMG_1.jpg'.
+ * For extensions: see the `SearchManager.prepareQuery` event.
+ */
+export interface MediaPathsSearch extends NegatableSearchQuery {
+  type: SearchQueryTypes.media_paths;
+  paths: string[];
 }
 
 export interface DistanceSearch extends NegatableSearchQuery {
@@ -149,9 +175,15 @@ export interface ResolutionSearch extends RangeSearch {
 }
 
 
-export interface OrientationSearch {
+export interface OrientationSearch extends NegatableSearchQuery {
   type: SearchQueryTypes.orientation;
   landscape: boolean;
+  negate?: boolean; // only set by SearchQueryUtils.negate, it has no text form
+}
+
+export interface MediaTypeSearch {
+  type: SearchQueryTypes.media_type;
+  mediaType: 'photo' | 'video';
 }
 
 export enum DatePatternFrequency {

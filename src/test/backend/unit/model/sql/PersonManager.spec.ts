@@ -1,8 +1,11 @@
+import {Request, Response} from 'express';
+import {PersonMWs} from '../../../../../src/backend/middlewares/PersonMWs';
+import {ErrorDTO} from '../../../../../src/common/entities/Error';
 import {expect} from 'chai';
 import {PersonManager} from '../../../../../src/backend/model/database/PersonManager';
 import {DBTestHelper} from '../../../DBTestHelper';
 import {TestHelper} from '../../../../TestHelper';
-import {PhotoDTO} from '../../../../../src/common/entities/PhotoDTO';
+import {FaceRegion, PhotoDTO, PhotoMetadata} from '../../../../../src/common/entities/PhotoDTO';
 import {Utils} from '../../../../../src/common/Utils';
 import {ParentDirectoryDTO} from '../../../../../src/common/entities/DirectoryDTO';
 import {VideoDTO} from '../../../../../src/common/entities/VideoDTO';
@@ -13,6 +16,8 @@ import {ProjectedPersonCacheEntity} from '../../../../../src/backend/model/datab
 import {ObjectManagers} from '../../../../../src/backend/model/ObjectManagers';
 import {SearchQueryTypes, TextSearch, TextSearchQueryMatchTypes} from '../../../../../src/common/entities/SearchQueryDTO';
 import {SessionContext} from '../../../../../src/backend/model/SessionContext';
+import {MediaEntity} from '../../../../../src/backend/model/database/enitites/MediaEntity';
+import {ExtensionMediaRepository} from '../../../../../src/backend/model/extension/object/ExtensionGallery';
 
 
 // to help WebStorm to handle the test cases
@@ -20,15 +25,14 @@ declare let describe: any;
 declare const after: any;
 declare const before: any;
 declare const beforeEach: any;
-declare const afterEach: any;
 declare const it: any;
 
 
 const tmpDescribe = describe;
-// eslint-disable-next-line prefer-const
 describe = DBTestHelper.describe();
 
 describe('PersonManager', (sqlHelper: DBTestHelper) => {
+  before(TestHelper.resetConfig);
   describe = tmpDescribe;
 
 
@@ -37,7 +41,6 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
   let v: VideoDTO;
   let p: PhotoDTO;
   let p2: PhotoDTO;
-  let pFaceLess: PhotoDTO;
 
   let savedPerson: PersonEntry[] = [];
 
@@ -47,13 +50,12 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
     p = TestHelper.getPhotoEntry1(directory);
     p2 = TestHelper.getPhotoEntry2(directory);
     const pFaceLessTmp = TestHelper.getPhotoEntry3(directory);
-    delete pFaceLessTmp.metadata.faces;
+    delete (pFaceLessTmp.metadata as {faces?: unknown}).faces;
     v = TestHelper.getVideoEntry1(directory);
 
     dir = await DBTestHelper.persistTestDir(directory);
     p = (dir.media.filter(m => m.name === p.name)[0] as any);
     p2 = (dir.media.filter(m => m.name === p2.name)[0] as any);
-    pFaceLess = (dir.media[2] as any);
     v = (dir.media.filter(m => m.name === v.name)[0] as any);
     savedPerson = await (await SQLConnection.getConnection()).getRepository(PersonEntry).createQueryBuilder('person')
       .leftJoin('person.cache', 'cache', 'cache.projectionKey = :pk AND cache.valid = 1', {pk: DBTestHelper.defaultSession.user.projectionKey})
@@ -85,9 +87,7 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
     await setUpSqlDB();
   });
 
-  after(async () => {
-    await sqlHelper.clearDB();
-  });
+  after(sqlHelper.clearDB);
 
   describe('Basic Operations', () => {
 
@@ -97,10 +97,10 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
 
       const selected = Utils.clone(await pm.get(DBTestHelper.defaultSession, 'Boba Fett'));
       expect(selected).to.not.be.undefined;
-      expect(selected.cache).to.be.not.undefined;
-      expect(selected.cache.count).to.be.greaterThan(0);
-      delete selected.cache;
-      delete person.cache;
+      expect(selected!.cache).to.be.not.undefined;
+      expect(selected!.cache.count).to.be.greaterThan(0);
+      delete (selected! as {cache?: unknown}).cache;
+      delete (person as {cache?: unknown}).cache;
       expect(selected).to.deep.equal(person);
     });
 
@@ -141,23 +141,43 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
       expect(count).to.be.equal(10);
     });
 
-    it('should update person', async () => {
-      const pm = new PersonManager();
-      const originalPerson = await pm.get(DBTestHelper.defaultSession, 'Boba Fett');
-      expect(originalPerson).to.not.be.undefined;
+    describe('starring', () => {
+      const star = async (name: string, body: unknown): Promise<{ person?: PersonEntry, err?: unknown }> => {
+        const req = {params: {name}, body, session: {context: DBTestHelper.defaultSession}} as unknown as Request;
+        let err: unknown;
+        await PersonMWs.updatePerson(req, {} as Response, (e?: unknown) => {
+          err = e;
+        });
+        return {person: req.resultPipe as PersonEntry, err};
+      };
 
-      await pm.updatePerson('Boba Fett', {
-        id: originalPerson.id,
-        name: 'Updated Boba Fett',
-        isFavourite: !originalPerson.isFavourite
+      it('should star and unstar a person', async () => {
+        for (const isFavourite of [true, false]) {
+          const {person, err} = await star('Boba Fett', {isFavourite});
+          expect(err).to.be.undefined;
+          expect(person!.isFavourite).to.equal(isFavourite);
+          expect((await new PersonManager().get(DBTestHelper.defaultSession, 'Boba Fett'))!.isFavourite).to.equal(isFavourite);
+        }
       });
 
+      it('should only change the star, not the name or the id', async () => {
+        const original = (await new PersonManager().get(DBTestHelper.defaultSession, 'Boba Fett'))!;
 
-      // Verify the person was actually updated in the database
-      const fetchedPerson = await pm.get(DBTestHelper.defaultSession, 'Updated Boba Fett');
-      expect(fetchedPerson).to.not.be.undefined;
-      expect(fetchedPerson.name).to.equal('Updated Boba Fett');
-      expect(fetchedPerson.isFavourite).to.equal(!originalPerson.isFavourite);
+        const {err} = await star('Boba Fett', {id: original.id + 100, name: 'Renamed', isFavourite: true});
+
+        expect(err).to.be.undefined;
+        expect(await new PersonManager().get(DBTestHelper.defaultSession, 'Renamed')).to.be.undefined;
+        const person = (await new PersonManager().get(DBTestHelper.defaultSession, 'Boba Fett'))!;
+        expect(person.id).to.equal(original.id);
+        expect(person.isFavourite).to.equal(true);
+      });
+
+      it('should refuse a request without a star', async () => {
+        for (const body of [undefined, {}, {name: 'Renamed'}, {isFavourite: 'yes'}, {isFavourite: null}]) {
+          expect((await star('Boba Fett', body)).err, JSON.stringify(body)).to.be.instanceOf(ErrorDTO);
+        }
+        expect(await new PersonManager().get(DBTestHelper.defaultSession, 'Renamed')).to.be.undefined;
+      });
     });
 
     it('should save new persons', async () => {
@@ -170,8 +190,8 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
 
       // Add new persons
       const newPersons = [
-        {name: 'New Person 1', mediaId: p.id},
-        {name: 'New Person 2', mediaId: p2.id}
+        {name: 'New Person 1', mediaId: p.id, hasThumbnail: true},
+        {name: 'New Person 2', mediaId: p2.id, hasThumbnail: true}
       ];
 
       await pm.saveAll(newPersons);
@@ -204,7 +224,7 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
 
       // Try to add existing person
       const duplicatePersons = [
-        {name: 'Unkle Ben', mediaId: p.id}
+        {name: 'Unkle Ben', mediaId: p.id, hasThumbnail: true}
       ];
 
       await pm.saveAll(duplicatePersons);
@@ -290,7 +310,7 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
 
       expect(personWithProjection).to.not.be.undefined;
       expect(personWithDefault).to.not.be.undefined;
-      expect(personWithProjection.name).to.equal(personWithDefault.name);
+      expect(personWithProjection!.name).to.equal(personWithDefault!.name);
 
 
       expect(await pm.get(projectionSession, 'Padmé Amidala')).to.be.undefined;
@@ -326,7 +346,7 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
       // Verify the person exists in the database but not in results
       const dbPerson = await personRepo.findOne({where: {name: 'Test Person Zero Count'}});
       expect(dbPerson).to.not.be.undefined;
-      expect(dbPerson.name).to.equal('Test Person Zero Count');
+      expect(dbPerson!.name).to.equal('Test Person Zero Count');
 
       // Clean up
       await personRepo.remove(savedTestPerson);
@@ -351,7 +371,7 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
       cacheEntry.person = savedTestPerson;
       cacheEntry.count = 0;
       cacheEntry.valid = true;
-      cacheEntry.sampleRegion = null;
+      cacheEntry.sampleRegion = null!;
       await cacheRepo.save(cacheEntry);
 
       // Reset memory cache to force reload from database
@@ -395,31 +415,30 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
       expect(validCacheCount).to.equal(0);
     });
 
-    it('should invalidate cache for specific directory', async () => {
+    it('should invalidate every cache entry on the change of a directory', async () => {
       const pm = new PersonManager();
       const connection = await SQLConnection.getConnection();
 
       // Ensure there are valid cache entries
       await pm.getAll(DBTestHelper.defaultSession);
 
-      let validCacheCount = await connection.getRepository(ProjectedPersonCacheEntity)
+      const validCacheCount = await connection.getRepository(ProjectedPersonCacheEntity)
         .count({where: {valid: true}});
       expect(validCacheCount).to.be.equal(10);
 
       // Trigger cache invalidation for the directory
       await pm.onNewDataVersion(dir);
 
-      // Some cache entries should be invalidated
       const validCacheCountAfter = await connection.getRepository(ProjectedPersonCacheEntity)
         .count({where: {valid: true}});
-      expect(validCacheCountAfter).to.be.lessThan(validCacheCount);
+      expect(validCacheCountAfter).to.equal(0);
     });
 
     it('should handle cache invalidation for non-existent directory', async () => {
       const pm = new PersonManager();
 
       // Should not throw error
-      await pm.onNewDataVersion(null);
+      await pm.onNewDataVersion(null!);
       await pm.onNewDataVersion({} as ParentDirectoryDTO);
       await pm.onNewDataVersion({id: 999999} as ParentDirectoryDTO);
     });
@@ -465,7 +484,7 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
       // Create a large batch of persons (more than 200 to test batching)
       const largeBatch = [];
       for (let i = 0; i < 250; i++) {
-        largeBatch.push({name: `Batch Person ${i}`, mediaId: p.id});
+        largeBatch.push({name: `Batch Person ${i}`, mediaId: p.id, hasThumbnail: true});
       }
 
       const initialCount = await connection.getRepository(PersonEntry).count();
@@ -503,6 +522,112 @@ describe('PersonManager', (sqlHelper: DBTestHelper) => {
 
       const faceCount = await pm.countFaces();
       expect(faceCount).to.equal(0);
+    });
+
+  });
+
+  describe('Sample face', () => {
+
+    before(setUpSqlDB);
+
+    it('should pick the face on the best rated visible photo', async () => {
+      const pm = new PersonManager();
+      // Anakin Skywalker is on the first photo (rating 1) and on the second one (rating 2)
+      const person = await pm.get(DBTestHelper.defaultSession, 'Anakin Skywalker');
+      expect(person!.cache.count).to.equal(2);
+      expect(person!.cache.sampleRegion!.media.name).to.equal(p2.name);
+
+      const projectionSession = await createProjectionSession({
+        type: SearchQueryTypes.file_name,
+        value: p.name,
+        matchType: TextSearchQueryMatchTypes.exact_match
+      } as TextSearch);
+      const projected = await pm.get(projectionSession, 'Anakin Skywalker');
+      expect(projected!.cache.count).to.equal(1);
+      expect(projected!.cache.sampleRegion!.media.name).to.equal(p.name);
+      // a person with no visible face is not listed
+      expect(await pm.get(projectionSession, 'Padmé Amidala')).to.equal(undefined);
+    });
+
+  });
+
+  describe('Sample face without a thumbnail', () => {
+    const withRegion = (name: string): FaceRegion => ({name, box: {height: 10, width: 10, left: 10, top: 10}});
+
+    // the media with the higher rating would be the sample
+    const setUp = async (): Promise<void> => {
+      await sqlHelper.initDB();
+      const directory = TestHelper.getDirectoryEntry();
+      const add = (media: PhotoDTO | VideoDTO, name: string, rating: 1 | 5, faces: FaceRegion[]): void => {
+        media.name = name;
+        media.metadata.rating = rating;
+        (media.metadata as PhotoMetadata).faces = faces;
+      };
+      add(TestHelper.getPhotoEntry(directory), 'region.jpg', 1, [withRegion('On Video'), withRegion('Tagged')]);
+      add(TestHelper.getPhotoEntry(directory), 'tag.jpg', 5, [{name: 'Tagged'}, {name: 'Only Tagged'}]);
+      // the sidecar of a video can have face regions too
+      add(TestHelper.getVideoEntry(directory), 'video.mp4', 5, [withRegion('On Video'), withRegion('Only On Video')]);
+      await DBTestHelper.persistTestDir(directory);
+    };
+
+    const sampleOf = async (name: string): Promise<{ count: number, sample: string | undefined }> => {
+      const person = await new PersonManager().get(DBTestHelper.defaultSession, name);
+      return {count: person!.cache.count, sample: person!.cache.sampleRegion?.media.name};
+    };
+
+    before(setUp);
+
+    it('should take the sample from a photo, not from a better rated video', async () => {
+      expect(await sampleOf('On Video')).to.deep.equal({count: 2, sample: 'region.jpg'});
+    });
+
+    it('should take the sample from a face with a region, not from a better rated tag', async () => {
+      expect(await sampleOf('Tagged')).to.deep.equal({count: 2, sample: 'region.jpg'});
+    });
+
+    it('should list a person who is only on videos or only tagged, without a sample', async () => {
+      expect(await sampleOf('Only On Video')).to.deep.equal({count: 1, sample: undefined});
+      expect(await sampleOf('Only Tagged')).to.deep.equal({count: 1, sample: undefined});
+    });
+
+    it('should get and lose the sample with the region of the face', async () => {
+      const om = ObjectManagers.getInstance();
+      const repository = new ExtensionMediaRepository(DBTestHelper.defaultSession);
+      const save = async (face: FaceRegion): Promise<PersonEntry> => {
+        const [media] = await repository.find({name: 'tag.jpg'});
+        media.metadata.faces = [{name: 'Tagged'}, face];
+        await repository.save(media);
+        return (await om.PersonManager.get(DBTestHelper.defaultSession, 'Only Tagged'))!;
+      };
+
+      const gained = await save(withRegion('Only Tagged'));
+      expect(gained.cache.count).to.equal(1);
+      expect(gained.cache.sampleRegion!.media.name).to.equal('tag.jpg');
+
+      const lost = await save({name: 'Only Tagged'});
+      expect(lost.cache.count).to.equal(1);
+      expect(lost.cache.sampleRegion).to.equal(null);
+    });
+
+  });
+
+  describe('Data change', () => {
+
+    before(setUpSqlDB);
+
+    it('should drop a person whose last face was removed from the changed directory', async () => {
+      const pm = new PersonManager();
+      const connection = await SQLConnection.getConnection();
+      // only the first photo has Boba Fett
+      expect((await pm.get(DBTestHelper.defaultSession, 'Boba Fett'))!.cache.count).to.equal(1);
+      expect((await pm.get(DBTestHelper.defaultSession, 'Anakin Skywalker'))!.cache.count).to.equal(2);
+
+      // e.g. an extension deletes the photo from the DB, then reports the change of its directory (with its id)
+      await connection.getRepository(MediaEntity).delete(p.id);
+      await pm.onNewDataVersion(dir);
+
+      expect(await pm.get(DBTestHelper.defaultSession, 'Boba Fett')).to.equal(undefined);
+      expect((await pm.get(DBTestHelper.defaultSession, 'Anakin Skywalker'))!.cache.count).to.equal(1);
     });
 
   });

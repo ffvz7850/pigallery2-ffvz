@@ -1,5 +1,5 @@
 import {Job} from './Job';
-import * as path from 'path';
+import * as path from 'node:path';
 import {Logger} from '../../../Logger';
 import {Config} from '../../../../common/config/private/Config';
 import {FileDTO} from '../../../../common/entities/FileDTO';
@@ -13,6 +13,7 @@ import {FileEntity} from '../../database/enitites/FileEntity';
 import {DirectoryBaseDTO, DirectoryDTOUtils} from '../../../../common/entities/DirectoryDTO';
 import {DirectoryScanSettings, DiskManager} from '../../fileaccess/DiskManager';
 import {DynamicConfig} from '../../../../common/entities/DynamicConfig';
+import {JobProgressStates} from '../../../../common/entities/job/JobProgressDTO';
 
 const LOG_TAG = '[FileJob]';
 
@@ -44,7 +45,7 @@ export abstract class FileJob<S extends { indexedOnly?: boolean } = { indexedOnl
   }
 
 
-  get LOG_TAG(): string {
+  override get LOG_TAG(): string {
     return '[FileJob]';
   }
 
@@ -71,6 +72,13 @@ export abstract class FileJob<S extends { indexedOnly?: boolean } = { indexedOnl
 
   protected abstract processFile(filePath: string): Promise<void>;
 
+  /**
+   * How many files the job works on at once
+   */
+  protected get concurrency(): number {
+    return 1;
+  }
+
   protected async step(): Promise<boolean> {
     if (
       this.fileQueue.length === 0 &&
@@ -82,8 +90,9 @@ export abstract class FileJob<S extends { indexedOnly?: boolean } = { indexedOnl
 
 
     if (!this.config.indexedOnly) {
-      if (this.directoryQueue.length > 0) {
-        await this.loadADirectoryFromDisk();
+      const directory = this.directoryQueue.shift();
+      if (directory !== undefined) {
+        await this.loadADirectoryFromDisk(directory);
         return true;
       } else if (this.fileQueue.length > 0) {
         this.Progress.Left = this.fileQueue.length;
@@ -104,7 +113,30 @@ export abstract class FileJob<S extends { indexedOnly?: boolean } = { indexedOnl
       }
     }
 
-    const filePath = this.fileQueue.shift();
+    await this.processFileQueue();
+    return true;
+  }
+
+  /**
+   * Processes the loaded files, `concurrency` at once: the next file starts as soon as one is done.
+   * When the job is stopped, it starts no new file and returns once the started ones are done.
+   */
+  private async processFileQueue(): Promise<void> {
+    const worker = async (): Promise<void> => {
+      while (this.Progress.State === JobProgressStates.running) {
+        const filePath = this.fileQueue.shift();
+        if (filePath === undefined) {
+          return;
+        }
+        await this.processQueuedFile(filePath);
+        // giving back the control to the main event loop, like Job does between the steps
+        await new Promise(setImmediate);
+      }
+    };
+    await Promise.all(Array.from({length: Math.min(this.concurrency, this.fileQueue.length)}, worker));
+  }
+
+  private async processQueuedFile(filePath: string): Promise<void> {
     try {
       if ((await this.shouldProcess(filePath)) === true) {
         this.Progress.Processed++;
@@ -118,18 +150,15 @@ export abstract class FileJob<S extends { indexedOnly?: boolean } = { indexedOnl
       console.error(e);
       Logger.error(
         LOG_TAG,
-        'Error during processing file:' + filePath + ', ' + e.toString()
+        'Error during processing file:' + filePath + ', ' + String(e)
       );
       this.Progress.log(
-        'Error during processing file:' + filePath + ', ' + e.toString()
+        'Error during processing file:' + filePath + ', ' + String(e)
       );
     }
-
-    return true;
   }
 
-  private async loadADirectoryFromDisk(): Promise<void> {
-    const directory = this.directoryQueue.shift();
+  private async loadADirectoryFromDisk(directory: string): Promise<void> {
     this.Progress.log('scanning directory: ' + directory);
     const scanned = await DiskManager.scanDirectoryNoMetadata(
       directory,
@@ -270,7 +299,7 @@ export abstract class FileJob<S extends { indexedOnly?: boolean } = { indexedOnl
     if (this.scanFilter.noVideo === true &&
       this.scanFilter.noPhoto === true &&
       this.scanFilter.noMetaFile === true) {
-      return;
+      return 0;
     }
     let count = 0;
     const connection = await SQLConnection.getConnection();

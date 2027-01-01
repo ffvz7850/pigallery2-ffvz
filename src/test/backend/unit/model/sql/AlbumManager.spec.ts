@@ -2,7 +2,7 @@ import {DBTestHelper} from '../../../DBTestHelper';
 import {ParentDirectoryDTO} from '../../../../../src/common/entities/DirectoryDTO';
 import {ObjectManagers} from '../../../../../src/backend/model/ObjectManagers';
 import {AlbumManager} from '../../../../../src/backend/model/database/AlbumManager';
-import {SearchQueryTypes, TextSearch, TextSearchQueryMatchTypes} from '../../../../../src/common/entities/SearchQueryDTO';
+import {SearchQueryTypes, SomeOfSearchQuery, TextSearch, TextSearchQueryMatchTypes} from '../../../../../src/common/entities/SearchQueryDTO';
 import {SQLConnection} from '../../../../../src/backend/model/database/SQLConnection';
 import {AlbumBaseEntity} from '../../../../../src/backend/model/database/enitites/album/AlbumBaseEntity';
 import {Utils} from '../../../../../src/common/Utils';
@@ -10,14 +10,23 @@ import {MediaDTO} from '../../../../../src/common/entities/MediaDTO';
 import {SavedSearchDTO} from '../../../../../src/common/entities/album/SavedSearchDTO';
 import {ProjectedAlbumCacheEntity} from '../../../../../src/backend/model/database/enitites/album/ProjectedAlbumCacheEntity';
 import {SessionContext} from '../../../../../src/backend/model/SessionContext';
+import {TestHelper} from '../../../../TestHelper';
+import chaiAsPromised from 'chai-as-promised';
+import {IndexingManager} from '../../../../../src/backend/model/database/IndexingManager';
+import {NotificationManager} from '../../../../../src/backend/model/NotifocationManager';
+import {Config} from '../../../../../src/common/config/private/Config';
+import {ProjectPath} from '../../../../../src/backend/ProjectPath';
+import {SearchQueryDTO} from '../../../../../src/common/entities/SearchQueryDTO';
+import {FileDTO} from '../../../../../src/common/entities/FileDTO';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const deepEqualInAnyOrder = require('deep-equal-in-any-order');
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 const chai = require('chai');
 
 chai.use(deepEqualInAnyOrder);
+chai.use(chaiAsPromised);
 const {expect} = chai;
 
 // to help WebStorm to handle the test cases
@@ -25,20 +34,19 @@ declare let describe: any;
 declare const after: any;
 declare const before: any;
 declare const beforeEach: any;
-declare const afterEach: any;
 declare const it: any;
 const tmpDescribe = describe;
 describe = DBTestHelper.describe(); // fake it os IDE plays nicely (recognize the test)
 
 
 describe('AlbumManager', (sqlHelper: DBTestHelper) => {
+  before(TestHelper.resetConfig);
   describe = tmpDescribe;
 
 
   const setUpSqlDB = async () => {
     await sqlHelper.initDB();
     await sqlHelper.setUpTestGallery();
-    await ObjectManagers.getInstance().init();
   };
 
   const createProjectionSession = async (query: any): Promise<SessionContext> => {
@@ -55,32 +63,28 @@ describe('AlbumManager', (sqlHelper: DBTestHelper) => {
     const tmpDir: ParentDirectoryDTO = m.directory as ParentDirectoryDTO;
     const tmpM = tmpDir.media;
     const tmpD = tmpDir.directories;
-    const tmpP = tmpDir.cache.cover;
+    const tmpP = tmpDir.cache!.cover;
     const tmpMT = tmpDir.metaFile;
-    delete tmpDir.directories;
-    delete tmpDir.media;
-    delete tmpDir.cache.cover;
-    delete tmpDir.metaFile;
+    delete (tmpDir as {directories?: unknown}).directories;
+    delete (tmpDir as {media?: unknown}).media;
+    delete tmpDir.cache!.cover;
+    delete (tmpDir as {metaFile?: unknown}).metaFile;
     const ret = Utils.clone(m);
-    delete ret.id;
+    delete (ret as {id?: unknown}).id;
     ret.directory = {path: ret.directory.path, name: ret.directory.name};
-    delete ret.metadata;
+    delete (ret as {metadata?: unknown}).metadata;
     tmpDir.directories = tmpD;
     tmpDir.media = tmpM;
-    tmpDir.cache.cover = tmpP;
+    tmpDir.cache!.cover = tmpP;
     tmpDir.metaFile = tmpMT;
     return ret;
   };
 
 
-  before(setUpSqlDB);
+  beforeEach(setUpSqlDB);
   after(sqlHelper.clearDB);
 
-  describe('Saved search', () => {
-
-
-    beforeEach(setUpSqlDB);
-    afterEach(sqlHelper.clearDB);
+  describe('Saved search', async() => {
 
     it('should add album', async () => {
       const am = new AlbumManager();
@@ -136,7 +140,7 @@ describe('AlbumManager', (sqlHelper: DBTestHelper) => {
         await am.deleteAlbum(2);
         expect(false).to.be.equal(true); // should not reach
       } catch (e) {
-        expect(e.message).to.equal('Could not delete album, id: 2. Album id is not found or the album is locked.');
+        expect((e as Error).message).to.equal('Could not delete album, id: 2. Album id is not found or the album is locked.');
       }
       expect(await connection.getRepository(AlbumBaseEntity).find()).to.deep.equalInAnyOrder([{
         id: 2,
@@ -144,6 +148,70 @@ describe('AlbumManager', (sqlHelper: DBTestHelper) => {
         locked: true,
         searchQuery: query
       } as SavedSearchDTO]);
+    });
+    // a lookup with a missing value must not match the first row
+    it('should not delete or skip albums without an id or name', async () => {
+      const am = new AlbumManager();
+      const connection = await SQLConnection.getConnection();
+      const query: TextSearch = {value: 'árvíz', type: SearchQueryTypes.any_text};
+      await am.addSavedSearch('Tükörfúrógép', Utils.clone(query));
+
+      await expect(am.deleteAlbum(undefined!)).to.be.rejectedWith(Error);
+      await expect(am.deleteAlbum(NaN)).to.be.rejectedWith(Error);
+      await expect(am.addIfNotExistSavedSearch(undefined!, Utils.clone(query), false)).to.be.rejectedWith(Error);
+      await expect(am.addIfNotExistSavedSearch('Other', undefined!, false)).to.be.rejectedWith(Error);
+
+      expect(await connection.getRepository(AlbumBaseEntity).find()).to.deep.equalInAnyOrder([{
+        id: 1,
+        name: 'Tükörfúrógép',
+        locked: false,
+        searchQuery: query
+      } as SavedSearchDTO]);
+    });
+
+    it('should not save an album with an invalid search query #557', async () => {
+      const am = new AlbumManager();
+      const connection = await SQLConnection.getConnection();
+      const query: TextSearch = {value: 'test', type: SearchQueryTypes.any_text};
+
+      await expect(am.addSavedSearch('Unknown type', {type: 999} as unknown as SearchQueryDTO)).to.be.rejectedWith(Error);
+      await expect(am.addSavedSearch('No value', {type: SearchQueryTypes.any_text} as SearchQueryDTO)).to.be.rejectedWith(Error);
+      await expect(am.addSavedSearch('Bad list', {
+        type: SearchQueryTypes.AND,
+        list: [Utils.clone(query), {type: 999}]
+      } as unknown as SearchQueryDTO)).to.be.rejectedWith(Error);
+      await expect(am.addSavedSearch('', Utils.clone(query))).to.be.rejectedWith(Error);
+      await expect(am.addSavedSearch('  ', Utils.clone(query))).to.be.rejectedWith(Error);
+
+      expect(await connection.getRepository(AlbumBaseEntity).find()).to.deep.equal([]);
+    });
+
+    it('should skip invalid saved searches of a .saved_searches.pg2conf and warn the admins #557', async () => {
+      const connection = await SQLConnection.getConnection();
+      const query: TextSearch = {value: 'árvíz', type: SearchQueryTypes.any_text};
+      const folder = path.join(TestHelper.TMP_DIR, 'pg2conf-gallery');
+      fs.mkdirSync(folder, {recursive: true});
+      fs.writeFileSync(path.join(folder, '.saved_searches.pg2conf'), JSON.stringify([
+        {name: 'Broken', searchQuery: {type: 999}},
+        {name: 'Tükörfúrógép', searchQuery: query}
+      ]));
+      Config.Media.folder = folder;
+      ProjectPath.reset();
+      NotificationManager.notifications = [];
+
+      await (IndexingManager as unknown as {
+        processServerSidePG2Conf: (parent: unknown, files: FileDTO[]) => Promise<void>
+      }).processServerSidePG2Conf({path: '.', name: ''}, [{name: '.saved_searches.pg2conf'} as FileDTO]);
+
+      expect(await connection.getRepository(AlbumBaseEntity).find()).to.deep.equal([{
+        id: 1,
+        name: 'Tükörfúrógép',
+        locked: true,
+        searchQuery: query
+      } as SavedSearchDTO]);
+      expect(NotificationManager.notifications.map(n => n.message)).to.have.length(1);
+      expect(NotificationManager.notifications[0].message).to.contain('Broken');
+      NotificationManager.notifications = [];
     });
   });
 
@@ -172,11 +240,58 @@ describe('AlbumManager', (sqlHelper: DBTestHelper) => {
 
   });
 
-  describe('Projection Tests', () => {
+  // #1312: an album whose saved search matches nothing (anymore) stays in the list, without a cover
+  it('should list an album whose search matches nothing, with no cover and count 0', async () => {
+    const am = new AlbumManager();
+    const query: TextSearch = {value: 'no such photo', type: SearchQueryTypes.any_text};
+    await am.addSavedSearch('Empty album', Utils.clone(query));
 
-    beforeEach(setUpSqlDB);
+    // twice: the first call fills the cache, the second reads it
+    for (let i = 0; i < 2; ++i) {
+      const albums = await am.getAll(DBTestHelper.defaultSession);
+      expect(albums.map(a => a.name)).to.deep.equal(['Empty album']);
+      expect((albums[0] as unknown as SavedSearchDTO).searchQuery).to.deep.equal(query);
+      expect(albums[0].cache, 'the album cache').to.not.be.undefined;
+      expect(albums[0].cache!.itemCount).to.equal(0);
+      expect(albums[0].cache!.cover ?? null).to.be.null;
+    }
+  });
 
-    afterEach(sqlHelper.clearDB);
+  it('should have an empty album for a search that can not match', async () => {
+    const am = new AlbumManager();
+    await am.addSavedSearch('Never', {
+      type: SearchQueryTypes.SOME_OF,
+      min: 5,
+      list: [{type: SearchQueryTypes.any_text, value: 'photo1'} as TextSearch, {type: SearchQueryTypes.any_text, value: 'jpg'} as TextSearch]
+    } as SomeOfSearchQuery);
+
+    const cache = (await am.getAll(DBTestHelper.defaultSession))[0].cache!;
+    expect(cache.itemCount).to.equal(0);
+    expect(cache.cover ?? null).to.equal(null);
+    expect(cache.oldestMedia ?? null).to.equal(null);
+  });
+
+  it('should list the albums when the search of one is too large', async () => {
+    const am = new AlbumManager();
+    const query: TextSearch = {value: 'photo1', type: SearchQueryTypes.any_text};
+    await am.addSavedSearch('Too large', {
+      type: SearchQueryTypes.SOME_OF,
+      min: 4,
+      list: Array.from({length: 40}, (_, i) => ({type: SearchQueryTypes.file_name, value: 'item ' + i} as TextSearch))
+    } as SomeOfSearchQuery);
+    await am.addSavedSearch('Test Album', query);
+    NotificationManager.notifications = [];
+
+    const albums = await am.getAll(DBTestHelper.defaultSession);
+    expect(albums.map(a => a.name)).to.have.members(['Too large', 'Test Album']);
+    expect(albums.find(a => a.name === 'Test Album')!.cache!.itemCount).to.equal(1);
+    expect(NotificationManager.notifications.map(n => n.message)).to.have.length(1);
+    expect(NotificationManager.notifications[0].message).to.contain('Too large');
+    expect(JSON.stringify(NotificationManager.notifications[0].details)).to.contain('too large for the database');
+    NotificationManager.notifications = [];
+  });
+
+  describe('Projection Tests',async () => {
 
     it('should get albums with projection session filtering by filename', async () => {
       const am = new AlbumManager();
@@ -216,11 +331,11 @@ describe('AlbumManager', (sqlHelper: DBTestHelper) => {
       expect(defaultAlbum1).to.not.be.undefined;
 
       // The album searching for 'photo1' should have no items under the 'sw1' filename projection
-      if (projectedAlbum1.cache) {
-        expect(projectedAlbum1.cache.itemCount).to.equal(0);
+      if (projectedAlbum1!.cache) {
+        expect(projectedAlbum1!.cache.itemCount).to.equal(0);
       }
-      if (defaultAlbum1.cache) {
-        expect(defaultAlbum1.cache.itemCount).to.equal(1);
+      if (defaultAlbum1!.cache) {
+        expect(defaultAlbum1!.cache.itemCount).to.equal(1);
       }
     });
 

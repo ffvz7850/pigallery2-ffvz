@@ -12,7 +12,7 @@ export class SharingRouter {
   public static route(app: express.Express): void {
     this.addShareLogin(app);
     this.addGetSharing(app);
-    this.addGetSharingKey(app);
+    this.addGetSharingPublicInfo(app);
     this.addCreateSharing(app);
     this.addUpdateSharing(app);
     this.addListSharing(app);
@@ -35,13 +35,13 @@ export class SharingRouter {
    * @param app
    * @private
    */
-  private static addGetSharingKey(app: express.Express): void {
+  private static addGetSharingPublicInfo(app: express.Express): void {
     app.get(
-      Config.Server.apiPath + '/share/:' + QueryParams.gallery.sharingKey_params + '/key',
-      // its a public path
-      SharingMWs.getSharingKey,
+      Config.Server.apiPath + '/share/:' + QueryParams.gallery.sharingKey_params + '/publicInfo',
+      // it's a public path
+      SharingMWs.getSharingPublicInfo,
       ServerTimingMWs.addServerTiming,
-      RenderingMWs.renderSharing
+      RenderingMWs.renderResult
     );
   }
 
@@ -58,9 +58,10 @@ export class SharingRouter {
 
   private static addCreateSharing(app: express.Express): void {
     app.post(
-      [Config.Server.apiPath + '/share/:directory(*)', Config.Server.apiPath + '/share/', Config.Server.apiPath + '/share//'],
+      [Config.Server.apiPath + '/share/{*directory}', Config.Server.apiPath + '/share/'],
       AuthenticationMWs.authenticate,
       AuthenticationMWs.authorise(UserRoles.User),
+      AuthenticationMWs.normalizePathParam('directory'),
       SharingMWs.createSharing,
       ServerTimingMWs.addServerTiming,
       RenderingMWs.renderSharing
@@ -69,9 +70,10 @@ export class SharingRouter {
 
   private static addUpdateSharing(app: express.Express): void {
     app.put(
-      [Config.Server.apiPath + '/share/:directory(*)', Config.Server.apiPath + '/share/', Config.Server.apiPath + '/share//'],
+      [Config.Server.apiPath + '/share/{*directory}', Config.Server.apiPath + '/share/'],
       AuthenticationMWs.authenticate,
       AuthenticationMWs.authorise(UserRoles.User),
+      AuthenticationMWs.normalizePathParam('directory'),
       SharingMWs.updateSharing,
       ServerTimingMWs.addServerTiming,
       RenderingMWs.renderSharing
